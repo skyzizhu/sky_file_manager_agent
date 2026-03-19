@@ -1,0 +1,1 @@
+"""Folder CLI demo package."""

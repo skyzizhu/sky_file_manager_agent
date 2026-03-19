@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "folder-cli-demo"
+version = "0.1.0"
+description = "A simple folder CRUD CLI for macOS beginners."
+requires-python = ">=3.9"
+
+[project.scripts]
+folder = "folder_cli.cli:main"
+folder-agent-input = "folder_agent.input_layer:main"
+folder-agent = "folder_agent.runner:main"
+folder-agent-subagents = "folder_agent.sub_agents:main"
+
+[tool.setuptools]
+packages = ["folder_cli", "folder_agent", "folder_core"]
