@@ -1,157 +1,114 @@
 import argparse
 import json
-import re
+import uuid
 from dataclasses import asdict, dataclass
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from folder_core.operations import (
+    copy_file,
+    copy_folder,
+    edit_file_content,
     OperationResult,
+    undo_last_task,
+    create_file,
     create_folder,
+    delete_file,
     delete_folder,
+    list_files,
     list_folders,
+    move_file,
+    move_file_to_folder,
+    move_folder,
+    move_folder_to_folder,
+    rename_file,
     rename_folder,
     resolve_base,
+    search_files,
+    search_folders,
+    show_file,
     show_folder,
 )
 
 from .input_layer import InputLayer, parse_metadata, read_raw_text
-
-
-SUPPORTED_ACTIONS = ("list", "show", "create", "rename", "delete")
-RISKY_ACTIONS = {"rename", "delete"}
-
-
-@dataclass(frozen=True)
-class AgentIntent:
-    action: str
-    target: Optional[str] = None
-    new_target: Optional[str] = None
-    confidence: float = 0.0
-    reason: str = ""
+from .intents import AgentIntent, infer_intent
+from .planner import PlanStep, PlannerOutput, build_plan as build_planner_output
+from .policy import PolicyDecision, PolicyExecutionStep, evaluate_plan
+from .understanding import UnderstandingService
 
 
 @dataclass(frozen=True)
 class AgentPlan:
     action: str
+    resource_type: str
     base: str
     target: Optional[str]
     new_target: Optional[str]
+    filters: Dict[str, object]
+    batch_action: Optional[str]
+    target_list: List[str]
+    selection_source: Optional[str]
+    content: Optional[str]
+    edit_mode: Optional[str]
     force: bool
     dry_run: bool
     requires_confirmation: bool
     summary: str
 
 
-def _strip_quotes(value: str) -> str:
-    return value.strip().strip("'").strip('"').strip()
+def build_plan(intent: AgentIntent, cwd: str, execute: bool, force: bool) -> PlannerOutput:
+    return build_planner_output(intent=intent, cwd=cwd, execute=execute, force=force)
 
 
-def infer_intent(text: str) -> AgentIntent:
-    normalized = " ".join(text.split())
-    lowered = normalized.lower()
-
-    rename_match = re.search(
-        r"(?:rename|change)\s+(?:folder\s+)?(?P<old>.+?)\s+(?:to|as)\s+(?P<new>.+)",
-        normalized,
-        flags=re.IGNORECASE,
-    )
-    if rename_match:
-        return AgentIntent(
-            action="rename",
-            target=_strip_quotes(rename_match.group("old")),
-            new_target=_strip_quotes(rename_match.group("new")),
-            confidence=0.93,
-            reason="Matched a rename request with old and new folder names.",
-        )
-
-    create_match = re.search(
-        r"(?:create|make|add)\s+(?:a\s+)?(?:new\s+)?(?:folder\s+)?(?P<name>.+)",
-        normalized,
-        flags=re.IGNORECASE,
-    )
-    if create_match:
-        return AgentIntent(
-            action="create",
-            target=_strip_quotes(create_match.group("name")),
-            confidence=0.9,
-            reason="Matched a create-folder style request.",
-        )
-
-    delete_match = re.search(
-        r"(?:delete|remove)\s+(?:folder\s+)?(?P<name>.+)",
-        normalized,
-        flags=re.IGNORECASE,
-    )
-    if delete_match:
-        return AgentIntent(
-            action="delete",
-            target=_strip_quotes(delete_match.group("name")),
-            confidence=0.9,
-            reason="Matched a delete-folder style request.",
-        )
-
-    show_match = re.search(
-        r"(?:show|inspect|details?\s+(?:for\s+)?)\s+(?:folder\s+)?(?P<name>.+)",
-        normalized,
-        flags=re.IGNORECASE,
-    )
-    if show_match:
-        return AgentIntent(
-            action="show",
-            target=_strip_quotes(show_match.group("name")),
-            confidence=0.86,
-            reason="Matched a show-folder style request.",
-        )
-
-    if any(keyword in lowered for keyword in ("list", "show folders", "what folders")):
-        return AgentIntent(
-            action="list",
-            confidence=0.82,
-            reason="Matched a folder listing request.",
-        )
-
-    return AgentIntent(
-        action="unknown",
-        confidence=0.0,
-        reason=(
-            "Could not map the request to a supported folder action. "
-            f"Supported actions: {', '.join(SUPPORTED_ACTIONS)}."
-        ),
-    )
-
-
-def build_plan(intent: AgentIntent, cwd: str, execute: bool, force: bool) -> AgentPlan:
-    if intent.action == "unknown":
-        raise ValueError(intent.reason)
-
-    base = str(resolve_base(cwd))
-    requires_confirmation = intent.action in RISKY_ACTIONS
-    summary = f"{intent.action} in {base}"
-    if intent.target:
-        summary += f" target={intent.target}"
-    if intent.new_target:
-        summary += f" new_target={intent.new_target}"
-    if force:
-        summary += " force=True"
-    if requires_confirmation:
-        summary += " confirmation-required"
-    if not execute:
-        summary += " (dry-run)"
-
+def _execution_plan_from_step(step: PolicyExecutionStep) -> AgentPlan:
     return AgentPlan(
-        action=intent.action,
-        base=base,
-        target=intent.target,
-        new_target=intent.new_target,
-        force=force,
-        dry_run=not execute,
-        requires_confirmation=requires_confirmation,
-        summary=summary,
+        action=step.action,
+        resource_type=step.resource_type,
+        base=step.base,
+        target=step.target,
+        new_target=step.new_target,
+        filters=step.filters,
+        batch_action=step.batch_action,
+        target_list=list(step.target_list),
+        selection_source=step.selection_source,
+        content=step.content,
+        edit_mode=step.edit_mode,
+        force=step.force,
+        dry_run=step.dry_run,
+        requires_confirmation=step.requires_confirmation,
+        summary=step.summary,
     )
 
 
 def _run_operation(plan: AgentPlan) -> OperationResult:
     base = resolve_base(plan.base)
+    if plan.resource_type == "file":
+        if plan.action == "list":
+            return list_files(base)
+        if plan.action == "show":
+            return show_file(base, plan.target or "")
+        if plan.action == "create":
+            return create_file(base, plan.target or "")
+        if plan.action == "rename":
+            return rename_file(base, plan.target or "", plan.new_target or "")
+        if plan.action == "delete":
+            return delete_file(base, plan.target or "", plan.force)
+        if plan.action == "copy":
+            return copy_file(base, plan.target or "", plan.new_target or "")
+        if plan.action == "move":
+            return move_file(base, plan.target or "", plan.new_target or "")
+        if plan.action == "search":
+            return search_files(base, plan.filters)
+        if plan.action == "edit":
+            return edit_file_content(
+                base,
+                plan.target or "",
+                plan.content or "",
+                plan.edit_mode or "",
+            )
+
+    if plan.action == "undo":
+        return undo_last_task(base)
+
     if plan.action == "list":
         return list_folders(base)
     if plan.action == "show":
@@ -162,6 +119,12 @@ def _run_operation(plan: AgentPlan) -> OperationResult:
         return rename_folder(base, plan.target or "", plan.new_target or "")
     if plan.action == "delete":
         return delete_folder(base, plan.target or "", plan.force)
+    if plan.action == "copy":
+        return copy_folder(base, plan.target or "", plan.new_target or "")
+    if plan.action == "move":
+        return move_folder(base, plan.target or "", plan.new_target or "")
+    if plan.action == "search":
+        return search_folders(base, plan.filters)
 
     return OperationResult(
         action=plan.action,
@@ -170,36 +133,196 @@ def _run_operation(plan: AgentPlan) -> OperationResult:
     )
 
 
-def execute_plan(plan: AgentPlan, approve_risky: bool = False) -> Dict[str, object]:
+def _run_batch_operation(plan: AgentPlan) -> Dict[str, object]:
+    base = resolve_base(plan.base)
     if plan.dry_run:
         return {
             "status": "dry-run",
             "message": f"Planned action: {plan.summary}",
         }
 
-    if plan.requires_confirmation and not approve_risky:
+    task_id = uuid.uuid4().hex if plan.batch_action == "delete" else None
+    item_results: List[Dict[str, object]] = []
+    success_count = 0
+
+    for target_name in plan.target_list:
+        if plan.batch_action == "delete":
+            if plan.resource_type == "file":
+                result = delete_file(base, target_name, plan.force, task_id=task_id)
+            else:
+                result = delete_folder(base, target_name, plan.force, task_id=task_id)
+        elif plan.batch_action == "move":
+            if plan.resource_type == "file":
+                result = move_file_to_folder(base, target_name, plan.new_target or "")
+            else:
+                result = move_folder_to_folder(base, target_name, plan.new_target or "")
+        else:
+            result = OperationResult(
+                action="batch",
+                success=False,
+                message=f"Unsupported batch action: {plan.batch_action}",
+            )
+        if result.success:
+            success_count += 1
+        item_results.append(asdict(result))
+
+    failed_count = len(item_results) - success_count
+    status = "completed" if failed_count == 0 else "partial_failed"
+    message = (
+        f"Batch {plan.batch_action} finished with {success_count} success(es) and "
+        f"{failed_count} failure(s)."
+    )
+    return {
+        "status": status,
+        "message": message,
+        "result": {
+            "success": failed_count == 0,
+            "action": "batch",
+            "task_id": task_id,
+            "resource_type": plan.resource_type,
+            "batch_action": plan.batch_action,
+            "target_count": len(plan.target_list),
+            "completed_count": success_count,
+            "failed_count": failed_count,
+            "selection_source": plan.selection_source,
+        },
+        "item_results": item_results,
+    }
+
+
+def execute_plan(plan: AgentPlan) -> Dict[str, object]:
+    if plan.action == "batch":
+        return _run_batch_operation(plan)
+    if plan.dry_run:
         return {
-            "status": "blocked",
-            "message": (
-                f"{plan.action} requires explicit approval. "
-                "Re-run with --approve-risky to execute this action."
-            ),
+            "status": "dry-run",
+            "message": f"Planned action: {plan.summary}",
         }
 
     result = _run_operation(plan)
+    status = "executed" if result.success else "failed"
     payload: Dict[str, object] = {
-        "status": "executed",
+        "status": status,
         "message": result.message,
         "result": asdict(result),
     }
-    if result.action == "list" and result.folders:
+    if result.action in {"list", "search"}:
         payload["folders"] = result.folders
+        payload["files"] = result.files
     return payload
 
 
+def _step_payload(step: PolicyExecutionStep, execution: Dict[str, object]) -> Dict[str, object]:
+    payload = {
+        "step_id": step.step_id,
+        "action": step.action,
+        "resource_type": step.resource_type,
+    }
+    payload.update(execution)
+    return payload
+
+
+def execute_steps(steps: List[PolicyExecutionStep]) -> Dict[str, object]:
+    if not steps:
+        return {
+            "status": "error",
+            "message": "No executable steps were provided.",
+        }
+
+    if len(steps) == 1:
+        return execute_plan(_execution_plan_from_step(steps[0]))
+
+    if all(step.dry_run for step in steps):
+        return {
+            "status": "dry-run",
+            "message": "Planned multi-step action.",
+            "step_results": [
+                {
+                    "step_id": step.step_id,
+                    "action": step.action,
+                    "resource_type": step.resource_type,
+                    "summary": step.summary,
+                }
+                for step in steps
+            ],
+        }
+
+    context: Dict[str, object] = {}
+    step_results: List[Dict[str, object]] = []
+
+    for step in steps:
+        if step.action == "search":
+            search_execution = execute_plan(_execution_plan_from_step(step))
+            step_results.append(_step_payload(step, search_execution))
+            if search_execution["status"] != "executed":
+                return {
+                    "status": "failed",
+                    "message": search_execution["message"],
+                    "step_results": step_results,
+                }
+
+            result_payload = search_execution.get("result", {})
+            targets = []
+            if step.resource_type == "file":
+                targets = list(result_payload.get("files", []))
+            else:
+                targets = list(result_payload.get("folders", []))
+            context[step.bind_output or "search_results"] = targets
+            if not targets:
+                return {
+                    "status": "completed_noop",
+                    "message": "Search step returned no targets for the next step.",
+                    "result": {
+                        "success": True,
+                        "action": "flow",
+                        "completed_count": 0,
+                        "failed_count": 0,
+                    },
+                    "step_results": step_results,
+                }
+            continue
+
+        if step.action == "batch":
+            target_list = list(context.get(step.targets_from, step.target_list))
+            batch_plan = AgentPlan(
+                action=step.action,
+                resource_type=step.resource_type,
+                base=step.base,
+                target=step.target,
+                new_target=step.new_target,
+                filters=step.filters,
+                batch_action=step.batch_action,
+                target_list=target_list,
+                selection_source=step.selection_source,
+                content=step.content,
+                edit_mode=step.edit_mode,
+                force=step.force,
+                dry_run=step.dry_run,
+                requires_confirmation=step.requires_confirmation,
+                summary=step.summary,
+            )
+            batch_execution = execute_plan(batch_plan)
+            step_results.append(_step_payload(step, batch_execution))
+            batch_execution["step_results"] = step_results
+            return batch_execution
+
+        return {
+            "status": "failed",
+            "message": f"Unsupported multi-step action: {step.action}",
+            "step_results": step_results,
+        }
+
+    return {
+        "status": "failed",
+        "message": "Multi-step execution completed without a terminal action.",
+        "step_results": step_results,
+    }
+
+
 class FolderAgentRunner:
-    def __init__(self) -> None:
+    def __init__(self, understanding_service: Optional[UnderstandingService] = None) -> None:
         self.input_layer = InputLayer()
+        self.understanding_service = understanding_service or UnderstandingService()
 
     def run(
         self,
@@ -211,6 +334,7 @@ class FolderAgentRunner:
         execute: bool = False,
         force: bool = False,
         approve_risky: bool = False,
+        debug_understanding: bool = False,
     ) -> Dict[str, object]:
         agent_input = self.input_layer.collect(
             raw_text=raw_text,
@@ -219,9 +343,11 @@ class FolderAgentRunner:
             session_id=session_id,
             metadata=metadata,
         )
-        intent = infer_intent(agent_input.normalized_text)
+        intent, diagnostics = self.understanding_service.understand_with_diagnostics(
+            agent_input.normalized_text
+        )
         if intent.action == "unknown":
-            return {
+            payload = {
                 "input": asdict(agent_input),
                 "intent": asdict(intent),
                 "plan": None,
@@ -230,6 +356,9 @@ class FolderAgentRunner:
                     "message": intent.reason,
                 },
             }
+            if debug_understanding:
+                payload["understanding"] = diagnostics.to_dict()
+            return payload
 
         plan = build_plan(
             intent=intent,
@@ -237,13 +366,33 @@ class FolderAgentRunner:
             execute=execute,
             force=force,
         )
-        execution = execute_plan(plan, approve_risky=approve_risky)
-        return {
+        policy = evaluate_plan(plan, approve_risky=approve_risky)
+        if policy.decision == "allow":
+            if not policy.normalized_steps and policy.normalized_step is None:
+                execution = {
+                    "status": "error",
+                    "message": "Policy allowed execution without a normalized step.",
+                }
+            elif policy.normalized_steps:
+                execution = execute_steps(policy.normalized_steps)
+            else:
+                execution = execute_plan(_execution_plan_from_step(policy.normalized_step))
+        else:
+            execution_status = "blocked" if policy.decision == "block" else policy.decision
+            execution = {
+                "status": execution_status,
+                "message": " ".join(policy.reasons).strip(),
+            }
+        payload = {
             "input": asdict(agent_input),
             "intent": asdict(intent),
             "plan": asdict(plan),
+            "policy": asdict(policy),
             "execution": execution,
         }
+        if debug_understanding:
+            payload["understanding"] = diagnostics.to_dict()
+        return payload
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -287,12 +436,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Force recursive deletion for delete requests.",
+        help="Compatibility flag for delete requests. Delete now moves items to trash by default.",
     )
     parser.add_argument(
         "--approve-risky",
         action="store_true",
-        help="Explicitly approve risky actions such as rename and delete.",
+        help="Explicitly approve risky actions such as rename, delete, move, and edit.",
+    )
+    parser.add_argument(
+        "--debug-understanding",
+        action="store_true",
+        help="Include understanding source and fallback diagnostics in the JSON output.",
     )
     return parser
 
@@ -311,6 +465,7 @@ def main() -> None:
         execute=args.execute,
         force=args.force,
         approve_risky=args.approve_risky,
+        debug_understanding=args.debug_understanding,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

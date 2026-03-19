@@ -31,12 +31,12 @@ def build_parser() -> argparse.ArgumentParser:
     rename_parser.add_argument("old_name", help="Current folder name")
     rename_parser.add_argument("new_name", help="New folder name")
 
-    delete_parser = subparsers.add_parser("delete", help="Delete a folder")
+    delete_parser = subparsers.add_parser("delete", help="Move a folder to the agent trash")
     delete_parser.add_argument("name", help="Folder name")
     delete_parser.add_argument(
         "--force",
         action="store_true",
-        help="Delete even if the folder is not empty",
+        help="Compatibility flag. Delete now moves folders to trash even when they are not empty.",
     )
 
     return parser
