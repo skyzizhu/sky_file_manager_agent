@@ -3,11 +3,18 @@
 __all__ = [
     "AgentIntent",
     "AgentPlan",
+    "ExecutionContext",
+    "ExecutionTask",
+    "StepExecutionResult",
+    "TaskExecutionResult",
     "FolderAgentRunner",
+    "PlanningService",
     "PlanStep",
     "PolicyDecision",
     "PolicyExecutionStep",
     "PlannerOutput",
+    "StructuredRequest",
+    "StructuredRequestError",
     "UnderstandingService",
     "SubAgentSpec",
     "build_plan",
@@ -19,11 +26,18 @@ __all__ = [
 def __getattr__(name: str):
     if name in {
         "AgentPlan",
+        "ExecutionContext",
+        "ExecutionTask",
+        "StepExecutionResult",
+        "TaskExecutionResult",
         "FolderAgentRunner",
+        "PlanningService",
         "PlanStep",
         "PolicyDecision",
         "PolicyExecutionStep",
         "PlannerOutput",
+        "StructuredRequest",
+        "StructuredRequestError",
         "UnderstandingService",
         "build_plan",
     }:
@@ -32,17 +46,32 @@ def __getattr__(name: str):
             FolderAgentRunner,
             build_plan,
         )
+        from .executor import (
+            ExecutionContext,
+            ExecutionTask,
+            StepExecutionResult,
+            TaskExecutionResult,
+        )
+        from .planning_service import PlanningService
         from .planner import PlanStep, PlannerOutput
         from .policy import PolicyDecision, PolicyExecutionStep
+        from .structured_request import StructuredRequest, StructuredRequestError
         from .understanding import UnderstandingService
 
         exports = {
             "AgentPlan": AgentPlan,
+            "ExecutionContext": ExecutionContext,
+            "ExecutionTask": ExecutionTask,
+            "StepExecutionResult": StepExecutionResult,
+            "TaskExecutionResult": TaskExecutionResult,
             "FolderAgentRunner": FolderAgentRunner,
+            "PlanningService": PlanningService,
             "PlanStep": PlanStep,
             "PolicyDecision": PolicyDecision,
             "PolicyExecutionStep": PolicyExecutionStep,
             "PlannerOutput": PlannerOutput,
+            "StructuredRequest": StructuredRequest,
+            "StructuredRequestError": StructuredRequestError,
             "UnderstandingService": UnderstandingService,
             "build_plan": build_plan,
         }

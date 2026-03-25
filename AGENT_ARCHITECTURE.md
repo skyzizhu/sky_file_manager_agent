@@ -23,9 +23,14 @@ Current repository stage:
 - Model-driven understanding is implemented and has been validated with GLM.
 - A provider-agnostic planner v1 is implemented.
 - Execution now supports both folder and file actions, including trash-backed delete and undo.
-- Batch operations v1 are now implemented for homogeneous `batch delete` and `batch move`.
+- Undo now covers trash-backed delete plus task-scoped recovery for rename, move, and supported single-step text edits.
+- Undo now also covers task-scoped recovery for supported single-step text file edits.
+- Batch operations now support homogeneous `batch delete`, `batch move`, `batch copy`, explicit-target template-based `batch rename`, and explicit-target file `batch append`.
 - Batch planning materializes an explicit target list before execution, and policy validates the set before any item runs.
-- Multi-step planner v1 now supports exactly two step-based flows: `search_then_move` and `search_then_delete`.
+- Multi-step planner now supports exactly four two-step flows: `search_then_move`, `search_then_delete`, `search_then_copy`, and `search_then_rename`.
+- Dual-model runtime v1 now supports separate understanding and planner model selection.
+- Workspace governance and safety policy now add configurable allowed roots, protected paths, policy profiles, execution budgets, and structured confirmation metadata on top of the existing task pipeline.
+- Observability and diagnostics now add a unified error shape, request-level trace, local structured request log, runtime health checks, metrics summary, and task diagnostics lookup.
 
 This means the repository is no longer just a folder demo, but it is still an early-stage scaffold for the full file manager agent.
 
@@ -33,12 +38,14 @@ This means the repository is no longer just a folder demo, but it is still an ea
 
 The current codebase already forms this chain:
 
-`input -> understanding -> planner -> policy -> executor -> core`
+`input -> understanding -> structured_request -> planner -> policy -> executor -> core`
 
 With two horizontal layers:
 
 - `model adapter`
 - `config`
+- `governance`
+- `observability`
 
 ## 3. Current Implemented Layers
 
@@ -64,6 +71,7 @@ Status:
 Files:
 
 - `folder_agent/intents.py`
+- `folder_agent/structured_request.py`
 - `folder_agent/understanding.py`
 
 Responsibilities:
@@ -72,6 +80,7 @@ Responsibilities:
 - Support rule-based understanding as fallback
 - Prefer model-based understanding when configured
 - Emit diagnostics for model fallback and provider issues
+- Normalize both rule and model understanding into the same versioned `StructuredRequest`
 
 Current structured result:
 
@@ -83,6 +92,7 @@ Current structured result:
 - `flow_type`
 - `batch_action`
 - `batch_targets`
+- `rename_template`
 - `content`
 - `edit_mode`
 - `confidence`
@@ -93,8 +103,9 @@ Status:
 - Implemented
 - Rule-based fallback exists
 - Model-based understanding exists
+- Canonical structured-request normalization now sits between understanding and planner
 - GLM real integration has been verified
-- flow understanding exists for the two supported search-driven templates
+- flow understanding exists for the supported search-driven templates, including templated rename flows
 
 ### 3.3 Model Adapter Layer
 
@@ -102,13 +113,16 @@ Files:
 
 - `folder_agent/model_config.py`
 - `folder_agent/model_adapter.py`
+- `folder_agent/planning_service.py`
 
 Responsibilities:
 
 - Load provider configuration from environment variables
+- Load explicit `understanding_model` and `planner_model`
+- Expose capability profiles and role selection
 - Normalize provider differences
 - Adapt OpenAI-compatible and Claude-compatible APIs
-- Parse provider responses into one intent shape
+- Parse provider responses into one intent shape and one planner shape
 
 Current supported providers:
 
@@ -125,14 +139,21 @@ Current realities:
 - `openai` and `claude` adapters are implemented and unit-tested
 - Provider behavior is isolated from planner and execution
 - Batch understanding is also provider-agnostic and returns the same intent shape
+- Dual-model runtime v1 targets `glm_openai_compatible` plus `qwen`
+- Understanding failures can fall back conservatively, while planner failures are surfaced directly
 
 ### 3.4 Planner Layer
 
-File: `folder_agent/planner.py`
+Files:
+
+- `folder_agent/planner.py`
+- `folder_agent/planning_service.py`
 
 Responsibilities:
 
-- Convert understanding output into a stable plan schema
+- Consume only canonical `StructuredRequest` input
+- Convert structured-request output into a stable plan schema
+- Optionally call a planner model and validate the result back into the same schema
 - Mark risk level
 - Mark confirmation requirements
 - Produce plan data independent of any model provider
@@ -160,12 +181,127 @@ Status:
 
 - Implemented
 - Provider-agnostic
-- Supports single-step actions plus two-step `search_then_move` / `search_then_delete`
+- Supports single-step actions plus two-step search-driven flows through the same provider-agnostic schema
+
+### 3.5 Governance Layer
+
+Files:
+
+- `folder_agent/governance.py`
+- `folder_agent/policy.py`
+
+Responsibilities:
+
+- Load local workspace-governance configuration
+- Resolve allowed workspace roots
+- Normalize protected-path rules
+- Apply profile-based confirmation and budget thresholds
+- Emit a stable confirmation payload for risky or blocked tasks
+- Stamp governance metadata into task history after successful execution
+
+Current governance objects:
+
+- `GovernanceConfig`
+- `GovernanceBudgets`
+
+Current governance fields include:
+
+- `profile`
+- `allowed_roots`
+- `protected_paths`
+- `protected_names`
+- `protect_hidden_paths`
+- `require_confirmation_for_medium`
+- `budgets`
+
+Status:
+
+- Implemented for the current policy/executor path
+- Reaches normal execution plus replay/redo materialization
+- Adds risk/profile/confirmation/protected-hit metadata to task history and task detail for tasks executed through the runtime
 - Batch requests still materialize a concrete `target_list`
 - Multi-step plans bind step 1 output and let step 2 consume it via `targets_from`
+- Planner model failures do not auto-failover across models
 - Designed to expand into multi-step planning later
 
-### 3.5 Runner / Orchestration Layer
+### 3.6 Observability Layer
+
+Files:
+
+- `folder_agent/errors.py`
+- `folder_agent/observability.py`
+- `folder_agent/runner.py`
+
+Responsibilities:
+
+- Normalize failures into one structured error taxonomy
+- Attach a lightweight request trace/timeline to each runner request
+- Persist a local structured request log under `.folder_agent_runtime/request_log.jsonl`
+- Provide read-only health, metrics, and task diagnostics views
+- Produce sanitized debug snapshots for failed or blocked requests
+
+Current observability objects:
+
+- `AgentError`
+- `RequestTrace`
+- `TraceEvent`
+
+Current observability surfaces:
+
+- `show diagnostic health`
+- `show diagnostic metrics`
+- `show diagnostics for task <task_id>`
+
+Status:
+
+- Implemented for the current runner/executor path
+- Keeps mutation semantics unchanged
+- Uses structured summaries instead of exposing raw journal or full request payload internals
+- Health checks currently cover model-config validity, workspace-policy validity, journal readability, and runtime-directory readiness
+- Metrics are local and derived from the structured request log rather than a remote telemetry platform
+
+### 3.5 Policy Layer
+
+File: `folder_agent/policy.py`
+
+Responsibilities:
+
+- Validate single-step and supported multi-step plans
+- Enforce confirmation gates and batch limits
+- Normalize executable steps for the executor
+
+Status:
+
+- Implemented
+- Provider-agnostic
+- Supports single-step, batch v1 including explicit-target batch append, and the supported strict two-step flows including `search_then_rename`
+
+### 3.6 Executor Layer
+
+File: `folder_agent/executor.py`
+
+Responsibilities:
+
+- Own execution of normalized tasks after policy approval
+- Execute single-step actions, batch v1, and supported multi-step flows
+- Reuse grouped task ids for undoable batch mutations such as delete, rename, move, and batch append
+- Maintain minimal task context for `bind_output` / `targets_from`
+- Return stable task and step result objects
+
+Current executor objects:
+
+- `ExecutionTask`
+- `ExecutionContext`
+- `StepExecutionResult`
+- `TaskExecutionResult`
+
+Status:
+
+- Implemented
+- Serial execution only
+- No dynamic replanning or compensation
+- Runner no longer contains filesystem execution logic
+### 3.7 Runner / Orchestration Layer
 
 File: `folder_agent/runner.py`
 
@@ -175,16 +311,16 @@ Responsibilities:
 - Call understanding service
 - Call planner
 - Call policy
-- Adapt the normalized execution step into current execution path
+- Build an execution task
+- Call the executor
 - Return structured JSON
 
 Status:
 
 - Implemented
-- Still contains temporary execution adaptation logic
-- Uses provider-agnostic planner and policy outputs
-
-### 3.6 Core Execution Layer
+- Now thin and orchestration-focused
+- Uses provider-agnostic planner, policy, and executor outputs
+### 3.8 Core Execution Layer
 
 File: `folder_core/operations.py`
 
@@ -219,7 +355,7 @@ Status:
 - This is the only layer that mutates the filesystem today
 - Supports grouped trash-backed delete/undo for batch delete v1
 
-### 3.7 Deterministic CLI Layer
+### 3.9 Deterministic CLI Layer
 
 File: `folder_cli/cli.py`
 
