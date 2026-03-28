@@ -7,7 +7,9 @@ from pathlib import Path
 from unittest import mock
 
 from folder_agent.governance import GovernanceConfig
+from folder_agent.external_runtime import build_external_interop_report, record_external_receipt, register_external_connector
 from folder_agent.intents import AgentIntent
+from folder_agent.memory_layer import get_memory_record, list_memory_records_by_type
 from folder_agent.model_adapter import ModelAdapterError
 from folder_agent.model_config import ModelProviderConfig
 from folder_agent.observability import (
@@ -20,8 +22,12 @@ from folder_agent.planner import build_plan
 from folder_agent.planning_service import PlannerServiceError
 from folder_agent.policy import evaluate_plan
 from folder_agent.runner import FolderAgentRunner, execute_steps, infer_intent
+from folder_agent.orchestration_runtime import build_orchestration_report, register_orchestration_run
+from folder_agent.rule_runtime import run_rule
 from folder_agent.structured_request import normalize_intent_to_structured_request
+from folder_agent.system_runtime import build_system_dashboard
 from folder_agent.planning_service import PlanningService
+from folder_agent.task_catalog import enable_rule, save_rule
 from folder_agent.understanding import UnderstandingService
 from folder_core.operations import create_file, create_folder
 
@@ -47,6 +53,281 @@ class IntentInferenceTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_runner_records_external_trigger_and_receipt(self) -> None:
+        runner = FolderAgentRunner()
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as extdir:
+            base = Path(tmpdir)
+            receipt_root = Path(extdir)
+            self.assertTrue(
+                register_external_connector(
+                    base,
+                    "partner_share",
+                    kind="shared_directory",
+                    target=str(receipt_root),
+                    scope_paths=["drop"],
+                ).success
+            )
+            self.assertTrue(
+                register_external_connector(
+                    base,
+                    "callback_sink",
+                    kind="receipt_inbox",
+                    target=str(receipt_root),
+                    scope_paths=["callbacks"],
+                ).success
+            )
+
+            result = runner.run(
+                raw_text="Show external connectors",
+                cwd=tmpdir,
+                source="external",
+                metadata={
+                    "connector_name": "partner_share",
+                    "callback_connector": "callback_sink",
+                },
+            )
+
+            self.assertIn(result["execution"]["status"], {"dry-run", "executed"})
+            interop = build_external_interop_report(base)
+            self.assertEqual(interop.metadata["interop"]["summary"]["trigger_count"], 1)
+            self.assertEqual(interop.metadata["interop"]["summary"]["receipt_count"], 1)
+            recent_trigger = interop.metadata["interop"]["recent_triggers"][-1]
+            recent_receipt = interop.metadata["interop"]["recent_receipts"][-1]
+            request_memory = list_memory_records_by_type(base, "request", limit=5)
+            trigger_memory = list_memory_records_by_type(base, "external_trigger", limit=10)
+            receipt_memory = list_memory_records_by_type(base, "external_receipt", limit=10)
+            self.assertEqual(len(request_memory), 1)
+            self.assertEqual(request_memory[0]["lineage"]["request_id"], result["request_id"])
+            self.assertEqual(request_memory[0]["payload"]["structured_request"]["action"], "show")
+            self.assertIn("execution_summary", request_memory[0]["payload"])
+            self.assertEqual(len(trigger_memory), 1)
+            self.assertEqual(len(receipt_memory), 1)
+            self.assertEqual(trigger_memory[0]["payload"]["connector_name"], "partner_share")
+            self.assertEqual(receipt_memory[0]["payload"]["connector_name"], "callback_sink")
+            self.assertEqual(recent_trigger["context"]["workspace"]["source"], "external")
+            self.assertEqual(
+                recent_trigger["context"]["connectors"]["external_connector_name"],
+                "partner_share",
+            )
+            self.assertEqual(
+                recent_receipt["context"]["connectors"]["receipt_connector_name"],
+                "callback_sink",
+            )
+            self.assertEqual(recent_receipt["context"]["request"]["action"], "show")
+            receipt_dir = receipt_root / "callbacks" / "folder_agent_receipts"
+            self.assertTrue(receipt_dir.exists())
+            self.assertEqual(len(list(receipt_dir.glob("*.json"))), 1)
+
+    def test_runner_request_memory_write_failure_does_not_break_execution(self) -> None:
+        runner = FolderAgentRunner()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            with mock.patch("folder_agent.observability.safe_record_request_memory", return_value=None):
+                result = runner.run(
+                    raw_text="Create folder demo",
+                    cwd=tmpdir,
+                    execute=True,
+                )
+
+            self.assertEqual(result["execution"]["status"], "executed")
+            self.assertTrue((base / "demo").exists())
+            self.assertIsNone(get_memory_record(base, f"request-{result['request_id']}"))
+
+    def test_runner_skips_external_trigger_when_connector_disallows_trigger(self) -> None:
+        runner = FolderAgentRunner()
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as extdir:
+            base = Path(tmpdir)
+            external_root = Path(extdir)
+            self.assertTrue(
+                register_external_connector(
+                    base,
+                    "partner_share",
+                    kind="shared_directory",
+                    target=str(external_root),
+                    scope_paths=["drop"],
+                    allow_trigger=False,
+                ).success
+            )
+
+            result = runner.run(
+                raw_text="Show external connectors",
+                cwd=tmpdir,
+                source="external",
+                metadata={"connector_name": "partner_share"},
+            )
+
+            self.assertIn(result["execution"]["status"], {"dry-run", "executed"})
+            interop = build_external_interop_report(base)
+            self.assertEqual(interop.metadata["interop"]["summary"]["trigger_count"], 0)
+
+    def test_runner_redacts_sensitive_external_metadata_in_interop_reports(self) -> None:
+        runner = FolderAgentRunner()
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as extdir:
+            base = Path(tmpdir)
+            receipt_root = Path(extdir)
+            self.assertTrue(
+                register_external_connector(
+                    base,
+                    "partner_share",
+                    kind="shared_directory",
+                    target=str(receipt_root),
+                    scope_paths=["drop"],
+                ).success
+            )
+            self.assertTrue(
+                register_external_connector(
+                    base,
+                    "callback_sink",
+                    kind="receipt_inbox",
+                    target=str(receipt_root),
+                    scope_paths=["callbacks"],
+                ).success
+            )
+
+            sensitive_metadata = {
+                "connector_name": "partner_share",
+                "callback_connector": "callback_sink",
+                "token": "token-super-secret",
+                "note": "password=hunter2 api_key=abc123 trace=ok",
+                "auth_header": "Bearer token=opaque-secret",
+            }
+
+            result = runner.run(
+                raw_text="Show external connectors",
+                cwd=tmpdir,
+                source="external",
+                metadata=sensitive_metadata,
+            )
+
+            self.assertIn(result["execution"]["status"], {"dry-run", "executed"})
+            interop = build_external_interop_report(base)
+            dashboard = build_system_dashboard(base)
+
+            interop_payload = interop.metadata["interop"]
+            system_interop_payload = dashboard.metadata["system"]["interop"]
+            serialized_interop = json.dumps(interop_payload, ensure_ascii=False)
+            serialized_system_interop = json.dumps(system_interop_payload, ensure_ascii=False)
+
+            for secret in ("token-super-secret", "hunter2", "abc123", "opaque-secret"):
+                self.assertNotIn(secret, serialized_interop)
+                self.assertNotIn(secret, serialized_system_interop)
+
+            recent_trigger = interop_payload["recent_triggers"][-1]
+            recent_receipt = interop_payload["recent_receipts"][-1]
+            self.assertEqual(recent_trigger["metadata"]["token"], "[redacted]")
+            self.assertIn("[redacted]", recent_trigger["metadata"]["note"])
+            self.assertIn("[redacted]", recent_trigger["metadata"]["auth_header"])
+            self.assertEqual(recent_receipt["metadata"]["token"], "[redacted]")
+            self.assertIn("[redacted]", recent_receipt["metadata"]["note"])
+
+    def test_runner_executes_orchestration_retry_compensate_and_confirm_receipt_actions(self) -> None:
+        runner = FolderAgentRunner()
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as extdir:
+            base = Path(tmpdir)
+            external_root = Path(extdir)
+            self.assertTrue(
+                register_external_connector(
+                    base,
+                    "partner_drop",
+                    kind="shared_directory",
+                    target=str(external_root),
+                    scope_paths=["deliveries"],
+                    allow_export=False,
+                    allow_receipt=False,
+                ).success
+            )
+
+            execution = runner.run(
+                raw_text="Create folder demo",
+                cwd=tmpdir,
+                execute=True,
+            )["execution"]
+            created = register_orchestration_run(
+                base,
+                origin_kind="request",
+                origin_ref="create-demo",
+                request_id="req-runner-orch",
+                execution_payload=execution,
+                delivery_connector="partner_drop",
+                bundle_name="demo-sync",
+                trigger_source="terminal",
+            )
+            run = created.metadata["run"]
+
+            retry_result = runner.run(
+                raw_text=f"Retry orchestration {run['run_id']}",
+                cwd=tmpdir,
+                execute=True,
+            )
+            self.assertIn(retry_result["execution"]["status"], {"failed", "partial_failed"})
+            self.assertEqual(retry_result["intent"]["resource_type"], "orchestration")
+
+            blocked_compensate = runner.run(
+                raw_text=f"Compensate orchestration {run['run_id']}",
+                cwd=tmpdir,
+                execute=True,
+            )
+            self.assertEqual(blocked_compensate["execution"]["status"], "blocked")
+            self.assertIn("explicit approval", blocked_compensate["execution"]["message"])
+
+            compensate_result = runner.run(
+                raw_text=f"Compensate orchestration {run['run_id']}",
+                cwd=tmpdir,
+                execute=True,
+                approve_risky=True,
+            )
+            self.assertEqual(compensate_result["execution"]["status"], "executed")
+            self.assertFalse((base / "demo").exists())
+
+            self.assertTrue(
+                register_external_connector(
+                    base,
+                    "receipt_drop",
+                    kind="shared_directory",
+                    target=str(external_root),
+                    scope_paths=["receipt_deliveries"],
+                    allow_export=True,
+                    allow_receipt=True,
+                ).success
+            )
+            receipt_execution = runner.run(
+                raw_text="Create folder confirmed",
+                cwd=tmpdir,
+                execute=True,
+            )["execution"]
+            receipt_run = register_orchestration_run(
+                base,
+                origin_kind="request",
+                origin_ref="create-confirmed",
+                request_id="req-confirm-runner",
+                execution_payload=receipt_execution,
+                delivery_connector="receipt_drop",
+                bundle_name="confirmed-sync",
+                trigger_source="terminal",
+            ).metadata["run"]
+            self.assertEqual(receipt_run["status"], "awaiting_receipt")
+
+            self.assertIsNotNone(
+                record_external_receipt(
+                    base,
+                    request_id="req-confirm-runner",
+                    connector_name="receipt_drop",
+                    status="executed",
+                    execution=receipt_execution,
+                )
+            )
+            confirm_result = runner.run(
+                raw_text=f"Confirm receipt for orchestration {receipt_run['run_id']}",
+                cwd=tmpdir,
+                execute=True,
+            )
+            self.assertEqual(confirm_result["execution"]["status"], "executed")
+            orchestration = build_orchestration_report(base)
+            confirmed_run = next(
+                item for item in orchestration.metadata["orchestration"]["runs"] if item["run_id"] == receipt_run["run_id"]
+            )
+            self.assertEqual(confirmed_run["delivery"]["receipt_status"], "received")
+
     def test_runner_returns_structured_planner_error(self) -> None:
         class FailingPlanningService:
             def plan(self, request, cwd, execute, force):
@@ -248,7 +529,8 @@ class RunnerTests(unittest.TestCase):
             payload = json.loads(completed.stdout)
             self.assertEqual(payload["intent"]["action"], "list")
             self.assertEqual(payload["policy"]["decision"], "allow")
-            self.assertEqual(payload["execution"]["status"], "dry-run")
+            self.assertEqual(payload["execution"]["status"], "executed")
+            self.assertIn("folders", payload["execution"]["result"])
 
     def test_cli_blocks_risky_action_without_approval(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -636,6 +918,582 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(metrics["understanding_failure_policies"]["model_fallback_to_rule"], 2)
             self.assertEqual(metrics["planner_failure_policies"]["direct_fail"], 2)
 
+    def test_runner_can_show_memory_operational_views_end_to_end(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runner.run(
+                raw_text="Create file notes.txt",
+                cwd=tmpdir,
+                execute=True,
+            )
+
+            summary = runner.run(
+                raw_text="Show memory summary",
+                cwd=tmpdir,
+                execute=True,
+            )
+            health = runner.run(
+                raw_text="Show memory health",
+                cwd=tmpdir,
+                execute=True,
+            )
+            retention = runner.run(
+                raw_text="Show memory retention",
+                cwd=tmpdir,
+                execute=True,
+            )
+
+            self.assertEqual(summary["execution"]["status"], "executed")
+            self.assertGreaterEqual(summary["execution"]["result"]["metadata"]["memory"]["record_count"], 1)
+            self.assertIn("growth", summary["execution"]["result"]["metadata"]["memory"])
+            self.assertEqual(health["execution"]["status"], "executed")
+            self.assertIn("malformed", health["execution"]["result"]["metadata"]["memory_health"])
+            self.assertEqual(retention["execution"]["status"], "executed")
+            self.assertIn("profiles", retention["execution"]["result"]["metadata"]["memory_retention"])
+
+    def test_runner_memory_health_on_clean_workspace_excludes_current_inflight_records(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = runner.run(
+                raw_text="Show memory health",
+                cwd=tmpdir,
+                execute=True,
+            )
+
+            self.assertEqual(result["execution"]["status"], "executed")
+            payload = result["execution"]["result"]["metadata"]["memory_health"]
+            self.assertEqual(payload["status"], "ready")
+            self.assertEqual(payload["orphaned_correlations"]["count"], 0)
+            self.assertEqual(payload["malformed"]["all_index_count"], 0)
+
+    def test_runner_system_dashboard_on_clean_workspace_excludes_current_inflight_memory_skew(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = runner.run(
+                raw_text="Show system dashboard",
+                cwd=tmpdir,
+                execute=True,
+            )
+
+            self.assertEqual(result["execution"]["status"], "executed")
+            memory = result["execution"]["result"]["metadata"]["system"]["memory"]
+            self.assertEqual(memory["health"]["status"], "ready")
+            self.assertEqual(memory["health"]["orphaned_correlations"]["count"], 0)
+
+    def test_runner_can_show_workbench_recovery_and_report_views_end_to_end(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            create_file(base, "notes.txt")
+            create_folder(base, "archive")
+            created_rule = save_rule(
+                base,
+                "copy_txt",
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "action": "batch",
+                        "resource_type": "file",
+                        "target": None,
+                        "new_target": "archive",
+                        "filters": {"name_equals": "notes.txt"},
+                        "flow_type": None,
+                        "batch_action": "copy",
+                        "batch_targets": [],
+                        "rename_template": None,
+                        "content": None,
+                        "edit_mode": None,
+                    }
+                ),
+            )
+            self.assertTrue(created_rule.success)
+            self.assertTrue(enable_rule(base, "copy_txt", schedule={"interval_minutes": 30}).success)
+            self.assertTrue(run_rule(base, "copy_txt", dry_run=False).success)
+
+            workbench = runner.run(
+                raw_text="Show workbench",
+                cwd=tmpdir,
+                execute=True,
+            )
+            recovery = runner.run(
+                raw_text="Show recovery center",
+                cwd=tmpdir,
+                execute=True,
+            )
+            inbox = runner.run(
+                raw_text="Show inbox",
+                cwd=tmpdir,
+                execute=True,
+            )
+            report = runner.run(
+                raw_text="Show report",
+                cwd=tmpdir,
+                execute=True,
+            )
+
+            self.assertEqual(workbench["execution"]["status"], "executed")
+            self.assertIn("workbench", workbench["execution"]["result"]["metadata"])
+            self.assertTrue(
+                any(
+                    item["entry_type"] == "rule_schedule"
+                    for item in workbench["execution"]["result"]["metadata"]["workbench"]["inbox"]["items"]
+                )
+            )
+
+            self.assertEqual(recovery["execution"]["status"], "executed")
+            self.assertGreaterEqual(
+                recovery["execution"]["result"]["metadata"]["recovery"]["recoverable_count"],
+                1,
+            )
+
+            self.assertEqual(inbox["execution"]["status"], "executed")
+            self.assertGreaterEqual(
+                inbox["execution"]["result"]["metadata"]["inbox"]["count"],
+                1,
+            )
+
+            self.assertEqual(report["execution"]["status"], "executed")
+            self.assertEqual(
+                report["execution"]["result"]["metadata"]["report"]["summary"]["due_rule_count"],
+                1,
+            )
+
+    def test_runner_can_show_system_dashboard_end_to_end(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            create_file(base, "notes.txt")
+            create_folder(base, "archive")
+            created_rule = save_rule(
+                base,
+                "copy_txt",
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "action": "batch",
+                        "resource_type": "file",
+                        "target": None,
+                        "new_target": "archive",
+                        "filters": {"name_equals": "notes.txt"},
+                        "flow_type": None,
+                        "batch_action": "copy",
+                        "batch_targets": [],
+                        "rename_template": None,
+                        "content": None,
+                        "edit_mode": None,
+                    }
+                ),
+            )
+            self.assertTrue(created_rule.success)
+            self.assertTrue(enable_rule(base, "copy_txt", schedule={"interval_minutes": 30}).success)
+            self.assertTrue(run_rule(base, "copy_txt", dry_run=False).success)
+
+            result = runner.run(
+                raw_text="Show system dashboard",
+                cwd=tmpdir,
+                execute=True,
+            )
+
+            self.assertEqual(result["execution"]["status"], "executed")
+            self.assertIn("system", result["execution"]["result"]["metadata"])
+            system = result["execution"]["result"]["metadata"]["system"]
+            self.assertIn("capacity", system)
+            self.assertIn("assets", system)
+            self.assertIn("distribution", system)
+            self.assertGreaterEqual(system["summary"]["active_asset_count"], 1)
+            self.assertGreaterEqual(system["summary"]["pending_delivery_count"], 1)
+
+    def test_runner_executes_read_only_system_dashboard_without_execute_flag(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = runner.run(
+                raw_text="Show system dashboard",
+                cwd=tmpdir,
+                execute=False,
+            )
+
+            self.assertEqual(result["execution"]["status"], "executed")
+            self.assertIn("system", result["execution"]["result"]["metadata"])
+            self.assertFalse(result["plan"]["dry_run"])
+
+    def test_runner_exposes_context_layer_payload_and_logs_context_summary(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as extdir:
+            base = Path(tmpdir)
+            external_root = Path(extdir)
+            self.assertTrue(
+                register_external_connector(
+                    base,
+                    "partner_share",
+                    kind="shared_directory",
+                    target=str(external_root),
+                    scope_paths=["deliveries"],
+                    allow_export=False,
+                    allow_receipt=False,
+                ).success
+            )
+            self.assertTrue(
+                register_external_connector(
+                    base,
+                    "callback_sink",
+                    kind="receipt_inbox",
+                    target=str(external_root),
+                    scope_paths=["callbacks"],
+                    allow_receipt=True,
+                ).success
+            )
+            result = runner.run(
+                raw_text="Show system dashboard",
+                cwd=tmpdir,
+                source="external",
+                metadata={
+                    "connector_name": "partner_share",
+                    "callback_connector": "callback_sink",
+                    "delivery_connector": "delivery_drop",
+                    "bundle_name": "system-snapshot",
+                    "max_retry_attempts": "5",
+                    "token": "secret-token",
+                },
+                execute=False,
+            )
+
+            context = result["context"]
+            self.assertEqual(context["workspace"]["source"], "external")
+            self.assertEqual(context["request"]["action"], "show")
+            self.assertEqual(context["request"]["effective_execute"], True)
+            self.assertEqual(context["connectors"]["external_connector_name"], "partner_share")
+            self.assertEqual(context["connectors"]["receipt_connector_name"], "callback_sink")
+            self.assertEqual(context["connectors"]["delivery_connector_name"], "delivery_drop")
+            self.assertEqual(context["connectors"]["bundle_name"], "system-snapshot")
+            self.assertEqual(context["connectors"]["max_retry_attempts"], 5)
+            self.assertIn("token", context["connectors"]["metadata_keys"])
+            self.assertEqual(context["collaboration"]["workspace_scope"], "current_workspace")
+            self.assertEqual(context["governance"]["decision"], "allow")
+
+            records = read_request_log(Path(tmpdir))
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["context_summary"]["workspace"]["source"], "external")
+            self.assertEqual(
+                records[0]["context_summary"]["connectors"]["external_connector_name"],
+                "partner_share",
+            )
+            self.assertIn("token", records[0]["context_summary"]["connectors"]["metadata_keys"])
+            self.assertEqual(
+                records[0]["context_summary"]["request"]["effective_execute"],
+                context["request"]["effective_execute"],
+            )
+
+            interop = build_external_interop_report(base).metadata["interop"]
+            self.assertEqual(interop["recent_triggers"][0]["context"]["workspace"]["request_id"], result["request_id"])
+            self.assertEqual(
+                interop["recent_triggers"][0]["context"]["connectors"]["delivery_connector_name"],
+                context["connectors"]["delivery_connector_name"],
+            )
+
+    def test_runner_persists_context_layer_into_task_history_and_detail(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            created = runner.run(
+                raw_text="Create file notes.txt",
+                cwd=tmpdir,
+                source="external",
+                metadata={
+                    "connector_name": "partner_share",
+                    "callback_connector": "callback_sink",
+                    "delivery_connector": "delivery_drop",
+                    "bundle_name": "notes-bundle",
+                },
+                execute=True,
+            )
+            self.assertEqual(created["execution"]["status"], "executed")
+            task_id = created["execution"]["result"]["task_id"]
+
+            history = runner.run(
+                raw_text="List recent tasks",
+                cwd=tmpdir,
+                execute=True,
+            )
+            detail = runner.run(
+                raw_text=f"Show task {task_id}",
+                cwd=tmpdir,
+                execute=True,
+            )
+
+            task_summary = history["execution"]["result"]["metadata"]["tasks"][0]
+            self.assertEqual(task_summary["context"]["workspace"]["source"], "external")
+            self.assertEqual(
+                task_summary["context"]["connectors"]["delivery_connector_name"],
+                "delivery_drop",
+            )
+
+            task_detail = detail["execution"]["result"]["metadata"]["task"]
+            self.assertEqual(task_detail["context"]["workspace"]["source"], "external")
+            self.assertEqual(task_detail["context"]["request"]["action"], "create")
+            self.assertEqual(task_detail["runtime"]["context"]["connectors"]["bundle_name"], "notes-bundle")
+
+    def test_runner_exposes_memory_bootstrap_in_context_and_debug_views(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            create_file(Path(tmpdir), "notes.txt")
+
+            first = runner.run(
+                raw_text='Write "secret content" to file notes.txt',
+                cwd=tmpdir,
+                execute=True,
+                approve_risky=True,
+            )
+            self.assertEqual(first["execution"]["status"], "executed")
+
+            second = runner.run(
+                raw_text='Write "updated content" to file notes.txt',
+                cwd=tmpdir,
+                execute=True,
+                approve_risky=True,
+            )
+
+            self.assertEqual(second["execution"]["status"], "executed")
+            bootstrap = second["context"]["memory"]
+            planner_hints = second["context"]["planner_hints"]
+            policy_signals = second["context"]["policy_signals"]
+            pre_execution = second["context"]["pre_execution_context"]
+            post_execution = second["execution"]["post_execution_memory_summary"]
+            follow_up = second["execution"]["follow_up_references"]
+            interaction_affordances = second["execution"]["interaction_affordances"]
+            user_response = second["user_response_context"]
+            self.assertEqual(bootstrap["status"], "ready")
+            self.assertGreaterEqual(bootstrap["item_count"], 1)
+            self.assertEqual(second["debug_snapshot"]["memory_bootstrap"]["item_count"], bootstrap["item_count"])
+            self.assertEqual(second["debug_snapshot"]["planner_hints"]["status"], planner_hints["status"])
+            self.assertEqual(second["debug_snapshot"]["policy_signals"]["status"], policy_signals["status"])
+            self.assertEqual(second["debug_snapshot"]["pre_execution_context"]["status"], pre_execution["status"])
+            self.assertEqual(second["debug_snapshot"]["post_execution_memory_summary"]["status"], post_execution["status"])
+            self.assertEqual(second["debug_snapshot"]["follow_up_references"]["status"], follow_up["status"])
+            self.assertEqual(second["debug_snapshot"]["interaction_affordances"]["status"], interaction_affordances["status"])
+            self.assertEqual(second["debug_snapshot"]["user_response_context"]["status"], user_response["status"])
+            self.assertEqual(second["interaction_affordances"]["status"], interaction_affordances["status"])
+            self.assertEqual(user_response["mode"], "concise")
+            self.assertEqual(second["debug_snapshot"]["user_response_context"]["mode"], "diagnostics")
+            self.assertIn("what_to_watch", user_response["rendering"]["collapsed_sections"])
+            affordance_types = {item["affordance_type"] for item in interaction_affordances["items"]}
+            self.assertIn("show_task_detail", affordance_types)
+            self.assertIn("undo_candidate", affordance_types)
+            self.assertEqual(second["planning"]["planner_hints"]["status"], "ready")
+            self.assertEqual(second["planning"]["hint_usage"]["consumed"], True)
+            self.assertGreaterEqual(second["planning"]["planner_hints"]["recent_similar_request_count"], 1)
+            planner_event = next(event for event in second["trace"]["events"] if event["stage"] == "planner")
+            self.assertEqual(planner_event["data"]["planner_hint_status"], "ready")
+            self.assertTrue(planner_event["data"]["planner_hint_consumed"])
+            self.assertEqual(second["policy"]["policy_signals"]["status"], "ready")
+            self.assertTrue(second["policy"]["signal_usage"]["consumed"])
+            self.assertIn("policy_signal_background", second["policy"]["confirmation"])
+            self.assertEqual(second["policy"]["confirmation"]["pre_execution_context"]["status"], "ready")
+            self.assertGreaterEqual(
+                second["policy"]["confirmation"]["pre_execution_context"]["recent_similar_requests"]["count"],
+                1,
+            )
+            policy_event = next(event for event in second["trace"]["events"] if event["stage"] == "policy")
+            self.assertEqual(policy_event["data"]["policy_signal_status"], "ready")
+            post_execution_event = next(event for event in second["trace"]["events"] if event["stage"] == "post_execution")
+            self.assertEqual(post_execution_event["data"]["user_response_mode"], "concise")
+            self.assertGreaterEqual(post_execution_event["data"]["interaction_affordance_count"], 1)
+            self.assertGreaterEqual(policy_event["data"]["policy_signal_reference_count"], 1)
+            self.assertEqual(policy_event["data"]["pre_execution_context_status"], "ready")
+            self.assertGreaterEqual(policy_event["data"]["pre_execution_similar_request_count"], 1)
+            self.assertEqual(post_execution["status"], "ready")
+            self.assertGreaterEqual(post_execution["recent_similar_completed_actions"]["count"], 1)
+            self.assertEqual(follow_up["status"], "ready")
+            self.assertTrue(
+                follow_up["undo_candidate_task_id"]
+                or follow_up["recent_similar_request_ref"]["memory_id"]
+            )
+            self.assertEqual(user_response["status"], "ready")
+            self.assertGreaterEqual(user_response["why_this_request_matters"]["similar_request_count"], 1)
+            self.assertEqual(
+                user_response["what_you_can_check_next"]["follow_up_references"]["status"],
+                follow_up["status"],
+            )
+            self.assertEqual(
+                second["execution"]["result"]["post_execution_memory_summary"]["status"],
+                post_execution["status"],
+            )
+            self.assertEqual(
+                second["execution"]["result"]["follow_up_references"]["status"],
+                follow_up["status"],
+            )
+            post_event = next(event for event in second["trace"]["events"] if event["stage"] == "post_execution")
+            self.assertEqual(post_event["data"]["similar_completed_count"], post_execution["recent_similar_completed_actions"]["count"])
+            self.assertGreaterEqual(post_event["data"]["follow_up_reference_count"], 0)
+
+            bootstrap_json = json.dumps(bootstrap, ensure_ascii=False)
+            planner_hints_json = json.dumps(planner_hints, ensure_ascii=False)
+            policy_signals_json = json.dumps(policy_signals, ensure_ascii=False)
+            pre_execution_json = json.dumps(pre_execution, ensure_ascii=False)
+            post_execution_json = json.dumps(post_execution, ensure_ascii=False)
+            follow_up_json = json.dumps(follow_up, ensure_ascii=False)
+            user_response_json = json.dumps(user_response, ensure_ascii=False)
+            self.assertNotIn("secret content", bootstrap_json)
+            self.assertNotIn("secret content", planner_hints_json)
+            self.assertNotIn("secret content", policy_signals_json)
+            self.assertNotIn("secret content", pre_execution_json)
+            self.assertNotIn("secret content", post_execution_json)
+            self.assertNotIn("secret content", follow_up_json)
+            self.assertNotIn("secret content", user_response_json)
+
+            records = read_request_log(Path(tmpdir))
+            self.assertEqual(records[-1]["context_summary"]["memory"]["item_count"], bootstrap["item_count"])
+            self.assertEqual(records[-1]["context_summary"]["planner_hints"]["status"], planner_hints["status"])
+            self.assertEqual(records[-1]["context_summary"]["policy_signals"]["status"], policy_signals["status"])
+            self.assertEqual(records[-1]["context_summary"]["pre_execution_context"]["status"], pre_execution["status"])
+            debug_json = json.dumps(records[-1]["debug_snapshot"]["memory_bootstrap"], ensure_ascii=False)
+            planning_json = json.dumps(records[-1]["planning"]["planner_hints"], ensure_ascii=False)
+            policy_json = json.dumps(records[-1]["policy_summary"]["policy_signals"], ensure_ascii=False)
+            pre_execution_record_json = json.dumps(records[-1]["debug_snapshot"]["pre_execution_context"], ensure_ascii=False)
+            self.assertNotIn("secret content", debug_json)
+            self.assertNotIn("secret content", planning_json)
+            self.assertNotIn("secret content", policy_json)
+            self.assertNotIn("secret content", pre_execution_record_json)
+
+    def test_runner_exposes_post_execution_memory_summary_for_blocked_request(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            create_file(Path(tmpdir), "notes.txt")
+            first = runner.run(
+                raw_text="Delete file notes.txt",
+                cwd=tmpdir,
+                execute=True,
+            )
+            self.assertEqual(first["execution"]["status"], "blocked")
+
+            second = runner.run(
+                raw_text="Delete file notes.txt",
+                cwd=tmpdir,
+                execute=True,
+            )
+
+            self.assertEqual(second["execution"]["status"], "blocked")
+            post_execution = second["execution"]["post_execution_memory_summary"]
+            follow_up = second["execution"]["follow_up_references"]
+            self.assertEqual(post_execution["status"], "ready")
+            self.assertGreaterEqual(post_execution["recent_target_failures"]["count"], 1)
+            self.assertIn("recent_target_failure_history", post_execution["warnings"])
+            self.assertEqual(follow_up["status"], "ready")
+            self.assertEqual(follow_up["recent_similar_request_ref"]["memory_id"], "")
+
+    def test_runner_registers_orchestration_report_with_context_summary(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runner.run(
+                raw_text="Create file notes.txt",
+                cwd=tmpdir,
+                source="external",
+                metadata={
+                    "connector_name": "partner_share",
+                    "callback_connector": "callback_sink",
+                    "delivery_connector": "delivery_drop",
+                    "bundle_name": "notes-sync",
+                },
+                execute=True,
+            )
+
+            orchestration = build_orchestration_report(Path(tmpdir))
+            self.assertTrue(orchestration.success)
+            run = orchestration.metadata["orchestration"]["runs"][0]
+            self.assertEqual(run["context"]["workspace"]["source"], "external")
+            self.assertEqual(run["context"]["workspace"]["request_id"], run["origin"]["request_id"])
+            self.assertEqual(run["context"]["request"]["action"], "create")
+            self.assertEqual(run["context"]["connectors"]["delivery_connector_name"], "delivery_drop")
+            self.assertEqual(
+                run["governance"]["collaboration"]["handoff"]["primary_channel"],
+                run["governance"]["collaboration"]["delivery"]["primary_channel"],
+            )
+
+    def test_runner_exposes_precise_policy_signal_history_for_blocked_requests(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            create_file(Path(tmpdir), "notes.txt")
+
+            first = runner.run(
+                raw_text="Delete file notes.txt",
+                cwd=tmpdir,
+                execute=True,
+                approve_risky=False,
+            )
+            self.assertEqual(first["policy"]["decision"], "block")
+
+            second = runner.run(
+                raw_text="Delete file notes.txt",
+                cwd=tmpdir,
+                execute=True,
+                approve_risky=False,
+            )
+
+            policy_signals = second["policy"]["policy_signals"]
+            self.assertEqual(policy_signals["status"], "ready")
+            self.assertGreaterEqual(policy_signals["recent_blocked_count"], 1)
+            self.assertGreaterEqual(policy_signals["recent_confirmation_required_count"], 1)
+            self.assertIn("recent_blocked_history_detected", policy_signals["warnings"])
+            self.assertIn("recent_confirmation_history_detected", policy_signals["warnings"])
+            self.assertIn(
+                "Recent related operations were policy-blocked.",
+                second["policy"]["confirmation"]["review_notes"],
+            )
+            self.assertIn(
+                "Recent similar work required confirmation before execution.",
+                second["policy"]["confirmation"]["review_notes"],
+            )
+            policy_event = next(event for event in second["trace"]["events"] if event["stage"] == "policy")
+            self.assertGreaterEqual(policy_event["data"]["policy_signal_blocked_count"], 1)
+            self.assertGreaterEqual(
+                policy_event["data"]["policy_signal_confirmation_history_count"],
+                1,
+            )
+
+    def test_runner_system_dashboard_tolerates_legacy_request_log_without_policy_summary(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            append_request_log(
+                Path(tmpdir),
+                {
+                    "request_id": "legacy-no-policy",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "action": "show",
+                    "resource_type": "diagnostic",
+                    "understanding": {"source": "rule"},
+                    "planning": {"source": "deterministic"},
+                    "plan_summary": None,
+                    "policy_summary": None,
+                    "execution_summary": {"status": "executed", "outcome": "success"},
+                    "trace": {"request_id": "legacy-no-policy", "events": []},
+                    "debug_snapshot": {},
+                    "error": None,
+                },
+            )
+
+            result = runner.run(
+                raw_text="Show system dashboard",
+                cwd=tmpdir,
+                execute=False,
+            )
+
+            self.assertEqual(result["execution"]["status"], "executed")
+            self.assertIn("system", result["execution"]["result"]["metadata"])
+            records = read_request_log(Path(tmpdir))
+            self.assertEqual(records[0]["context_summary"]["workspace"]["request_id"], "legacy-no-policy")
+            self.assertEqual(records[0]["context_summary"]["request"]["action"], "show")
+
     def test_runner_can_create_and_apply_rule_end_to_end(self) -> None:
         runner = FolderAgentRunner()
 
@@ -699,6 +1557,36 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(applied["execution"]["status"], "completed")
             self.assertTrue((base / "archive" / "notes.txt").exists())
             self.assertGreaterEqual(listed["execution"]["result"]["metadata"]["template_count"], 1)
+            template_memory = list_memory_records_by_type(base, "template_run", limit=5)
+            self.assertEqual(len(template_memory), 1)
+            self.assertEqual(template_memory[0]["payload"]["template_name"], "archive_files_by_suffix")
+            self.assertEqual(template_memory[0]["payload"]["request_id"], applied["request_id"])
+            self.assertEqual(template_memory[0]["payload"]["status"], "completed")
+            self.assertEqual(template_memory[0]["lineage"]["parent_memory_id"], f"request-{applied['request_id']}")
+            self.assertIn(
+                f"task-{applied['execution']['result']['task_id']}",
+                template_memory[0]["lineage"]["related_memory_ids"],
+            )
+
+    def test_runner_template_memory_write_failure_does_not_break_execution(self) -> None:
+        runner = FolderAgentRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            create_file(base, "notes.txt")
+            create_folder(base, "archive")
+
+            with mock.patch("folder_agent.runner.safe_record_template_run_memory", return_value=None):
+                applied = runner.run(
+                    raw_text="Apply template archive_files_by_suffix for files with suffix txt to archive",
+                    cwd=tmpdir,
+                    execute=True,
+                    approve_risky=True,
+                )
+
+            self.assertEqual(applied["execution"]["status"], "completed")
+            self.assertTrue((base / "archive" / "notes.txt").exists())
+            self.assertEqual(list_memory_records_by_type(base, "template_run", limit=5), [])
 
     def test_runner_metrics_include_rule_and_template_counts(self) -> None:
         runner = FolderAgentRunner()
@@ -763,8 +1651,37 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("planning", diagnostics)
             self.assertIn("runtime_explanation", diagnostics)
             self.assertIn("task_runtime", diagnostics)
+            self.assertIn("memory", diagnostics)
             self.assertIsNotNone(diagnostics["task_runtime"])
             self.assertEqual(diagnostics["runtime_explanation"]["understanding_fallback_used"], False)
+            self.assertEqual(diagnostics["memory"]["anchor"]["request_id"], created["request_id"])
+            self.assertEqual(diagnostics["memory"]["anchor"]["task_id"], task_id)
+            self.assertGreaterEqual(diagnostics["memory"]["counts"]["by_type"]["request"], 1)
+            self.assertGreaterEqual(diagnostics["memory"]["counts"]["by_type"]["task"], 1)
+            self.assertEqual(diagnostics["memory"]["seed_memory_id"], f"task-{task_id}")
+            self.assertGreaterEqual(diagnostics["memory"]["related_counts"]["by_type"]["request"], 1)
+            related_ids = {record["memory_id"] for record in diagnostics["memory"]["related_records"]}
+            self.assertIn(f"request-{created['request_id']}", related_ids)
+            self.assertIn("related_memory", diagnostics)
+            self.assertEqual(diagnostics["related_memory"]["seed_memory_id"], f"task-{task_id}")
+            self.assertEqual(diagnostics["related_memory"]["status"], "ready")
+            self.assertGreaterEqual(len(diagnostics["related_memory"]["items"]), 1)
+            compact_item = diagnostics["related_memory"]["items"][0]
+            self.assertIn("memory_id", compact_item)
+            self.assertIn("relation", compact_item)
+            self.assertNotIn("payload", compact_item)
+            self.assertIn("post_execution_memory_summary", diagnostics)
+            self.assertIn("follow_up_references", diagnostics)
+            self.assertIn("interaction_affordances", diagnostics)
+            self.assertIn("user_response_context", diagnostics)
+            self.assertIn(
+                diagnostics["post_execution_memory_summary"]["status"],
+                {"empty", "ready"},
+            )
+            self.assertIn(diagnostics["follow_up_references"]["status"], {"empty", "ready"})
+            self.assertIn(diagnostics["interaction_affordances"]["status"], {"empty", "ready"})
+            self.assertIn(diagnostics["user_response_context"]["status"], {"empty", "ready"})
+            self.assertEqual(diagnostics["user_response_context"]["mode"], "diagnostics")
 
     def test_runner_wraps_executor_internal_exception_into_structured_error(self) -> None:
         runner = FolderAgentRunner()
@@ -963,6 +1880,10 @@ class RunnerTests(unittest.TestCase):
             )
             self.assertEqual(preview["execution"]["status"], "dry-run")
             self.assertEqual(preview["execution"]["result"]["preview"]["status"], "ready")
+            self.assertIn(
+                preview["execution"]["result"]["preview"]["pre_execution_context"]["status"],
+                {"empty", "ready"},
+            )
             self.assertFalse((Path(tmpdir) / "notes.txt").exists())
 
             executed = runner.run(
@@ -1014,6 +1935,12 @@ class RunnerTests(unittest.TestCase):
             created = runner.run(
                 raw_text="Create file notes.txt",
                 cwd=tmpdir,
+                source="external",
+                metadata={
+                    "connector_name": "partner_share",
+                    "delivery_connector": "delivery_drop",
+                    "bundle_name": "notes-sync",
+                },
                 execute=True,
             )
             source_task_id = created["execution"]["result"]["task_id"]
@@ -1040,6 +1967,16 @@ class RunnerTests(unittest.TestCase):
             original = next(task for task in tasks if task["task_id"] == source_task_id)
             self.assertEqual(latest["redone_from_task_id"], source_task_id)
             self.assertIn(new_task_id, original["redo_task_ids"])
+            self.assertEqual(latest["context"]["workspace"]["source"], "terminal")
+            self.assertEqual(latest["context"]["request"]["action"], "create")
+            self.assertEqual(latest["context"]["connectors"]["delivery_connector_name"], "delivery_drop")
+            self.assertEqual(latest["context"]["lineage"]["relation_type"], "redo")
+            self.assertEqual(latest["context"]["lineage"]["source_task_id"], source_task_id)
+            self.assertEqual(
+                latest["context"]["lineage"]["source_request_id"],
+                original["context"]["workspace"]["request_id"],
+            )
+            self.assertEqual(latest["context"]["lineage"]["source_workspace_source"], "external")
 
             detail = runner.run(
                 raw_text=f"Show task {new_task_id}",
@@ -1048,6 +1985,10 @@ class RunnerTests(unittest.TestCase):
             )
             self.assertEqual(detail["execution"]["status"], "executed")
             self.assertEqual(detail["execution"]["result"]["metadata"]["task"]["redone_from_task_id"], source_task_id)
+            self.assertEqual(
+                detail["execution"]["result"]["metadata"]["task"]["context"]["lineage"]["source_task_id"],
+                source_task_id,
+            )
 
     def test_runner_can_show_grouped_flow_task_detail_by_explicit_task_id(self) -> None:
         runner = FolderAgentRunner()

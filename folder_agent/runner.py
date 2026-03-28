@@ -1,6 +1,8 @@
 import argparse
+import inspect
 import json
 from dataclasses import asdict, is_dataclass
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .executor import (
@@ -9,7 +11,21 @@ from .executor import (
     execute_steps,
     execute_task,
 )
+from .context_layer import (
+    AgentRuntimeContext,
+    as_context_summary,
+    build_interaction_affordances,
+    build_executor_context_contract,
+    build_follow_up_references,
+    build_post_execution_memory_summary,
+    build_planner_context_contract,
+    build_policy_context_contract,
+    build_runtime_context,
+    build_user_response_context,
+    normalize_context_summary,
+)
 from .errors import AgentError, classify_error
+from .external_runtime import record_external_receipt, record_external_trigger
 from .governance import GovernanceConfig, load_governance_config
 from .input_layer import InputLayer, parse_metadata, read_raw_text
 from .intents import AgentIntent, infer_intent
@@ -18,14 +34,22 @@ from .planning_service import PlanningDiagnostics, PlannerServiceError, Planning
 from .observability import (
     RequestTrace,
     append_request_log,
+    build_compact_memory_view,
     build_debug_snapshot,
     generate_request_id,
+    sanitize_structured_request_payload,
     summarize_execution_payload,
+    summarize_follow_up_references_payload,
+    summarize_interaction_affordances_payload,
     summarize_plan_payload,
+    summarize_post_execution_memory_summary_payload,
     summarize_policy_payload,
+    summarize_user_response_context_payload,
 )
+from .orchestration_runtime import register_orchestration_run
 from .policy import evaluate_plan
-from .structured_request import StructuredRequestError, normalize_intent_to_structured_request
+from .structured_request import StructuredRequest, StructuredRequestError, normalize_intent_to_structured_request
+from .memory_layer import safe_record_template_run_memory
 from .understanding import UnderstandingService
 
 
@@ -66,6 +90,10 @@ def build_plan(intent: AgentIntent, cwd: str, execute: bool, force: bool) -> Pla
     return build_planner_output(request=request, cwd=cwd, execute=execute, force=force)
 
 
+def _is_read_only_request(request: StructuredRequest) -> bool:
+    return request.action in {"show", "list", "search"}
+
+
 class FolderAgentRunner:
     def __init__(
         self,
@@ -83,10 +111,75 @@ class FolderAgentRunner:
         return PlanningDiagnostics(source="external", model_attempted=False)
 
     @staticmethod
+    def _planner_call_supports_hints(callable_obj: object) -> bool:
+        try:
+            signature = inspect.signature(callable_obj)
+        except (TypeError, ValueError):
+            return False
+        if "planner_hints" in signature.parameters:
+            return True
+        return any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in signature.parameters.values())
+
+    @staticmethod
+    def _debug_snapshot_with_context(
+        debug_snapshot: Dict[str, object],
+        context: Optional[AgentRuntimeContext],
+        post_execution_memory_summary: Optional[Dict[str, object]] = None,
+        follow_up_references: Optional[Dict[str, object]] = None,
+        interaction_affordances: Optional[Dict[str, object]] = None,
+        user_response_context: Optional[Dict[str, object]] = None,
+    ) -> Dict[str, object]:
+        if context is None:
+            enriched = dict(debug_snapshot)
+            if post_execution_memory_summary is not None:
+                enriched["post_execution_memory_summary"] = summarize_post_execution_memory_summary_payload(
+                    post_execution_memory_summary
+                )
+            if follow_up_references is not None:
+                enriched["follow_up_references"] = summarize_follow_up_references_payload(
+                    follow_up_references
+                )
+            if interaction_affordances is not None:
+                enriched["interaction_affordances"] = summarize_interaction_affordances_payload(
+                    interaction_affordances
+                )
+            if user_response_context is not None:
+                enriched["user_response_context"] = summarize_user_response_context_payload(
+                    user_response_context,
+                    mode="diagnostics",
+                )
+            return enriched
+        enriched = dict(debug_snapshot)
+        context_payload = _safe_asdict(context) or {}
+        enriched["memory_bootstrap"] = context_payload.get("memory", {})
+        enriched["planner_hints"] = context_payload.get("planner_hints", {})
+        enriched["policy_signals"] = context_payload.get("policy_signals", {})
+        enriched["pre_execution_context"] = context_payload.get("pre_execution_context", {})
+        if post_execution_memory_summary is not None:
+            enriched["post_execution_memory_summary"] = summarize_post_execution_memory_summary_payload(
+                post_execution_memory_summary
+            )
+        if follow_up_references is not None:
+            enriched["follow_up_references"] = summarize_follow_up_references_payload(
+                follow_up_references
+            )
+        if interaction_affordances is not None:
+            enriched["interaction_affordances"] = summarize_interaction_affordances_payload(
+                interaction_affordances
+            )
+        if user_response_context is not None:
+            enriched["user_response_context"] = summarize_user_response_context_payload(
+                user_response_context,
+                mode="diagnostics",
+            )
+        return enriched
+
+    @staticmethod
     def _build_payload(
         *,
         request_id: str,
         agent_input: object,
+        context: AgentRuntimeContext,
         intent: Optional[AgentIntent],
         structured_request: Optional[object],
         plan: Optional[PlannerOutput],
@@ -98,10 +191,23 @@ class FolderAgentRunner:
         understanding: Optional[Dict[str, object]],
         planning: Optional[Dict[str, object]],
         debug_understanding: bool,
+        post_execution_memory_summary: Optional[Dict[str, object]] = None,
+        follow_up_references: Optional[Dict[str, object]] = None,
+        interaction_affordances: Optional[Dict[str, object]] = None,
+        user_response_context: Optional[Dict[str, object]] = None,
     ) -> Dict[str, object]:
+        enriched_debug_snapshot = FolderAgentRunner._debug_snapshot_with_context(
+            debug_snapshot,
+            context,
+            post_execution_memory_summary=post_execution_memory_summary,
+            follow_up_references=follow_up_references,
+            interaction_affordances=interaction_affordances,
+            user_response_context=user_response_context,
+        )
         payload: Dict[str, object] = {
             "request_id": request_id,
             "input": _safe_asdict(agent_input),
+            "context": _safe_asdict(context),
             "intent": _safe_asdict(intent),
             "structured_request": _safe_asdict(structured_request),
             "plan": _safe_asdict(plan),
@@ -109,8 +215,17 @@ class FolderAgentRunner:
             "execution": execution,
             "trace": trace.to_dict(),
             "error": error.to_dict() if error is not None else None,
-            "debug_snapshot": debug_snapshot,
+            "debug_snapshot": enriched_debug_snapshot,
         }
+        if user_response_context is not None:
+            payload["user_response_context"] = summarize_user_response_context_payload(
+                user_response_context,
+                mode="concise",
+            )
+        if interaction_affordances is not None:
+            payload["interaction_affordances"] = summarize_interaction_affordances_payload(
+                interaction_affordances
+            )
         if debug_understanding and understanding is not None:
             payload["understanding"] = understanding
         if planning is not None:
@@ -122,7 +237,9 @@ class FolderAgentRunner:
         *,
         request_id: str,
         agent_input: object,
+        context: AgentRuntimeContext,
         intent: Optional[AgentIntent],
+        structured_request: Optional[object],
         understanding: Optional[Dict[str, object]],
         planning: Optional[Dict[str, object]],
         plan: Optional[PlannerOutput],
@@ -131,9 +248,22 @@ class FolderAgentRunner:
         trace: RequestTrace,
         debug_snapshot: Dict[str, object],
         error: Optional[AgentError],
+        post_execution_memory_summary: Optional[Dict[str, object]] = None,
+        follow_up_references: Optional[Dict[str, object]] = None,
+        interaction_affordances: Optional[Dict[str, object]] = None,
+        user_response_context: Optional[Dict[str, object]] = None,
     ) -> Dict[str, object]:
         plan_payload = _safe_asdict(plan)
         policy_payload = _safe_asdict(policy)
+        structured_request_payload = sanitize_structured_request_payload(_safe_asdict(structured_request))
+        enriched_debug_snapshot = FolderAgentRunner._debug_snapshot_with_context(
+            debug_snapshot,
+            context,
+            post_execution_memory_summary=post_execution_memory_summary,
+            follow_up_references=follow_up_references,
+            interaction_affordances=interaction_affordances,
+            user_response_context=user_response_context,
+        )
         return {
             "request_id": request_id,
             "created_at": trace.events[0].at if trace.events else None,
@@ -142,15 +272,317 @@ class FolderAgentRunner:
             "action": getattr(intent, "action", None),
             "resource_type": getattr(intent, "resource_type", None),
             "flow_type": getattr(intent, "flow_type", None),
+            "context_summary": _safe_asdict(context),
+            "structured_request_summary": structured_request_payload,
             "understanding": understanding,
             "planning": planning,
             "plan_summary": summarize_plan_payload(plan_payload),
             "policy_summary": summarize_policy_payload(policy_payload),
             "execution_summary": summarize_execution_payload(execution),
             "trace": trace.to_dict(),
-            "debug_snapshot": debug_snapshot,
+            "debug_snapshot": enriched_debug_snapshot,
             "error": error.to_dict() if error is not None else None,
         }
+
+    @staticmethod
+    def _record_external_interop(
+        *,
+        agent_input: object,
+        request_id: str,
+        context: Optional[AgentRuntimeContext],
+        execution: Dict[str, object],
+    ) -> None:
+        if context is None:
+            return
+        context_summary = as_context_summary(context)
+        contract = build_executor_context_contract(context_summary)
+        if not contract.should_record_external_interop:
+            return
+        base = Path(str(getattr(agent_input, "cwd", ".")))
+        metadata = getattr(agent_input, "metadata", {})
+        metadata_payload = metadata if isinstance(metadata, dict) else None
+        connector_name = contract.external_connector_name
+        receipt_connector_name = contract.receipt_connector_name
+        accepted = bool(contract.action)
+        try:
+            record_external_trigger(
+                base,
+                request_id=request_id,
+                source=contract.workspace_source,
+                connector_name=connector_name,
+                action=contract.action,
+                resource_type=contract.resource_type,
+                target=contract.target,
+                metadata=metadata_payload,
+                accepted=accepted,
+                context_summary=context_summary,
+            )
+            record_external_receipt(
+                base,
+                request_id=request_id,
+                connector_name=receipt_connector_name,
+                status=str(execution.get("status", "")),
+                execution=execution,
+                metadata=metadata_payload,
+                context_summary=context_summary,
+            )
+        except OSError:
+            pass
+
+    @staticmethod
+    def _record_orchestration(
+        *,
+        agent_input: object,
+        request_id: str,
+        execution: Dict[str, object],
+        context: Optional[AgentRuntimeContext] = None,
+    ) -> str:
+        if context is None:
+            return ""
+        context_summary = as_context_summary(context)
+        contract = build_executor_context_contract(context_summary)
+        if not contract.should_record_orchestration:
+            return ""
+        base = Path(str(getattr(agent_input, "cwd", ".")))
+        metadata = getattr(agent_input, "metadata", {})
+        metadata_payload = metadata if isinstance(metadata, dict) else {}
+        origin_ref = contract.orchestration_origin_ref or request_id
+        try:
+            result = register_orchestration_run(
+                base,
+                origin_kind=contract.orchestration_origin_kind,
+                origin_ref=origin_ref,
+                request_id=contract.request_id or request_id,
+                execution_payload=execution,
+                delivery_connector=contract.delivery_connector_name,
+                callback_connector=contract.receipt_connector_name,
+                bundle_name=contract.bundle_name,
+                trigger_source=contract.workspace_source,
+                metadata=metadata_payload,
+                max_retry_attempts=contract.max_retry_attempts,
+                runtime_context_summary=context_summary,
+            )
+            run_payload = result.metadata.get("run", {}) if isinstance(result.metadata, dict) else {}
+            if isinstance(run_payload, dict):
+                return str(run_payload.get("run_id", "") or "")
+        except OSError:
+            return ""
+        return ""
+
+    @staticmethod
+    def _build_post_execution_memory_summary(
+        *,
+        agent_input: object,
+        context: Optional[AgentRuntimeContext],
+        execution: Dict[str, object],
+        request_id: str,
+        orchestration_run_id: str = "",
+    ) -> Dict[str, object]:
+        if context is None:
+            return {}
+        execution_summary = summarize_execution_payload(execution) or {}
+        task_ids = execution_summary.get("task_ids")
+        task_id = (
+            str(task_ids[0]).strip()
+            if isinstance(task_ids, list) and task_ids and isinstance(task_ids[0], str)
+            else ""
+        )
+        result_payload = execution.get("result")
+        result_dict = result_payload if isinstance(result_payload, dict) else {}
+        source_task_id = str(result_dict.get("source_task_id", "") or "").strip()
+        base = Path(str(getattr(agent_input, "cwd", ".")))
+        seed_memory_id = (
+            f"orchestration-{orchestration_run_id}"
+            if orchestration_run_id
+            else (f"task-{task_id}" if task_id else "")
+        )
+        related_memory = build_compact_memory_view(
+            base,
+            memory_id=seed_memory_id,
+            request_id=request_id,
+            task_id=task_id,
+            run_id=orchestration_run_id,
+        )
+        return build_post_execution_memory_summary(
+            as_context_summary(context),
+            related_memory=related_memory,
+            execution_summary=execution_summary,
+            task_id=task_id,
+            run_id=orchestration_run_id,
+            source_task_id=source_task_id,
+        )
+
+    @staticmethod
+    def _build_follow_up_references(
+        *,
+        agent_input: object,
+        context: Optional[AgentRuntimeContext],
+        execution: Dict[str, object],
+        request_id: str,
+        post_execution_memory_summary: Optional[Dict[str, object]],
+        orchestration_run_id: str = "",
+    ) -> Dict[str, object]:
+        if context is None:
+            return {}
+        execution_summary = summarize_execution_payload(execution) or {}
+        task_ids = execution_summary.get("task_ids")
+        task_id = (
+            str(task_ids[0]).strip()
+            if isinstance(task_ids, list) and task_ids and isinstance(task_ids[0], str)
+            else ""
+        )
+        base = Path(str(getattr(agent_input, "cwd", ".")))
+        seed_memory_id = (
+            f"orchestration-{orchestration_run_id}"
+            if orchestration_run_id
+            else (f"task-{task_id}" if task_id else "")
+        )
+        related_memory = build_compact_memory_view(
+            base,
+            memory_id=seed_memory_id,
+            request_id=request_id,
+            task_id=task_id,
+            run_id=orchestration_run_id,
+        )
+        return build_follow_up_references(
+            as_context_summary(context),
+            post_execution_memory_summary=post_execution_memory_summary,
+            related_memory=related_memory,
+            task_id=task_id,
+            run_id=orchestration_run_id,
+        )
+
+    @staticmethod
+    def _build_user_response_context(
+        *,
+        agent_input: object,
+        context: Optional[AgentRuntimeContext],
+        request_id: str,
+        post_execution_memory_summary: Optional[Dict[str, object]],
+        follow_up_references: Optional[Dict[str, object]],
+        orchestration_run_id: str = "",
+    ) -> Dict[str, object]:
+        if context is None:
+            return {}
+        context_summary = as_context_summary(context)
+        base = Path(str(getattr(agent_input, "cwd", ".")))
+        task_id = ""
+        follow_payload = follow_up_references if isinstance(follow_up_references, dict) else {}
+        if isinstance(follow_payload.get("undo_candidate_task_id"), str) and follow_payload.get("undo_candidate_task_id"):
+            task_id = str(follow_payload.get("undo_candidate_task_id"))
+        elif isinstance(follow_payload.get("related_task_id"), str) and follow_payload.get("related_task_id"):
+            task_id = str(follow_payload.get("related_task_id"))
+        related_memory = build_compact_memory_view(
+            base,
+            request_id=request_id,
+            task_id=task_id,
+            run_id=orchestration_run_id,
+        )
+        return build_user_response_context(
+            context_summary,
+            related_memory=related_memory,
+            pre_execution_context=context_summary.get("pre_execution_context"),
+            post_execution_memory_summary=post_execution_memory_summary,
+            follow_up_references=follow_up_references,
+            planner_hints=context_summary.get("planner_hints"),
+            policy_signals=context_summary.get("policy_signals"),
+        )
+
+    @staticmethod
+    def _build_interaction_affordances(
+        *,
+        agent_input: object,
+        context: Optional[AgentRuntimeContext],
+        request_id: str,
+        execution: Dict[str, object],
+        post_execution_memory_summary: Optional[Dict[str, object]],
+        follow_up_references: Optional[Dict[str, object]],
+        orchestration_run_id: str = "",
+        policy: Optional[object] = None,
+    ) -> Dict[str, object]:
+        if context is None:
+            return {}
+        context_summary = as_context_summary(context)
+        execution_summary = summarize_execution_payload(execution) or {}
+        task_ids = execution_summary.get("task_ids")
+        task_id = (
+            str(task_ids[0]).strip()
+            if isinstance(task_ids, list) and task_ids and isinstance(task_ids[0], str)
+            else ""
+        )
+        policy_payload = _safe_asdict(policy) or {}
+        confirmation_payload = policy_payload.get("confirmation", {}) if isinstance(policy_payload, dict) else {}
+        confirmation = confirmation_payload if isinstance(confirmation_payload, dict) else {}
+        policy_status = str(execution.get("status", ""))
+        approval_state = "not_required"
+        if bool(confirmation.get("blocked")):
+            approval_state = "policy_blocked"
+        elif str(confirmation.get("decision", "")) == "confirmable" and policy_status == "blocked":
+            approval_state = "awaiting_confirmation"
+        elif bool(confirmation.get("required")):
+            approval_state = "approved_execution"
+        governance_payload = {
+            "approval_required": bool(confirmation.get("required")),
+            "approval_state": approval_state,
+            "protected_constraints_hit": bool(policy_payload.get("protected_path_hits"))
+            if isinstance(policy_payload, dict)
+            else False,
+            "protected_path_hits": (
+                list(policy_payload.get("protected_path_hits", []))
+                if isinstance(policy_payload, dict) and isinstance(policy_payload.get("protected_path_hits"), list)
+                else []
+            ),
+        }
+        return build_interaction_affordances(
+            context_summary,
+            pre_execution_context=context_summary.get("pre_execution_context"),
+            post_execution_memory_summary=post_execution_memory_summary,
+            follow_up_references=follow_up_references,
+            policy_signals=context_summary.get("policy_signals"),
+            governance=governance_payload,
+            task_id=task_id,
+            run_id=orchestration_run_id,
+        )
+
+    @staticmethod
+    def _record_template_run(
+        *,
+        agent_input: object,
+        request_id: str,
+        structured_request: Optional[StructuredRequest],
+        runtime_context: Optional[AgentRuntimeContext],
+        plan: Optional[PlannerOutput],
+        policy: Optional[object],
+        execution: Dict[str, object],
+    ) -> None:
+        if structured_request is None:
+            return
+        if structured_request.action != "apply" or structured_request.resource_type != "template":
+            return
+        if runtime_context is None:
+            return
+        execution_result = execution.get("result")
+        result_payload = execution_result if isinstance(execution_result, dict) else {}
+        task_id = str(result_payload.get("task_id", "")).strip()
+        if not task_id:
+            task_ids = result_payload.get("task_ids")
+            if isinstance(task_ids, list) and task_ids:
+                task_id = str(task_ids[0]).strip()
+        safe_record_template_run_memory(
+            Path(str(getattr(agent_input, "cwd", "."))),
+            {
+                "request_id": request_id,
+                "template_name": structured_request.target or "",
+                "status": str(execution.get("status", "")),
+                "message": str(execution.get("message", "")),
+                "task_id": task_id,
+                "structured_request": sanitize_structured_request_payload(asdict(structured_request)),
+                "plan_summary": summarize_plan_payload(_safe_asdict(plan)),
+                "policy_summary": summarize_policy_payload(_safe_asdict(policy)),
+                "execution_summary": summarize_execution_payload(execution),
+                "context_summary": runtime_context.to_dict(),
+            },
+        )
 
     def run(
         self,
@@ -189,6 +621,9 @@ class FolderAgentRunner:
         diagnostics_dict: Optional[Dict[str, object]] = None
         planning_dict: Optional[Dict[str, object]] = None
         agent_error: Optional[AgentError] = None
+        effective_execute: Optional[bool] = execute
+        runtime_context: Optional[AgentRuntimeContext] = None
+        planning_context: Optional[AgentRuntimeContext] = None
 
         try:
             intent, structured_request, diagnostics = self.understanding_service.understand_request_with_diagnostics(
@@ -240,9 +675,20 @@ class FolderAgentRunner:
                 execution=execution,
                 error=agent_error,
             )
+            runtime_context = build_runtime_context(
+                agent_input=agent_input,
+                request_id=request_id,
+                structured_request=None,
+                policy=None,
+                execute_requested=execute,
+                effective_execute=effective_execute,
+                force=force,
+                approve_risky=approve_risky,
+            )
             payload = self._build_payload(
                 request_id=request_id,
                 agent_input=agent_input,
+                context=runtime_context,
                 intent=None,
                 structured_request=None,
                 plan=None,
@@ -261,31 +707,51 @@ class FolderAgentRunner:
                 planning=None,
                 debug_understanding=debug_understanding,
             )
+            request_record = self._build_request_record(
+                request_id=request_id,
+                agent_input=agent_input,
+                context=runtime_context,
+                intent=None,
+                understanding={
+                    "source": "rule",
+                    "model_attempted": False,
+                    "provider": None,
+                    "model_name": None,
+                    "fallback_reason": None,
+                },
+                planning=None,
+                plan=None,
+                policy=None,
+                execution=execution,
+                trace=trace,
+                debug_snapshot=debug_snapshot,
+                error=agent_error,
+            )
             try:
-                append_request_log(
-                    agent_input.cwd,
-                    self._build_request_record(
-                        request_id=request_id,
-                        agent_input=agent_input,
-                        intent=None,
-                        understanding={
-                            "source": "rule",
-                            "model_attempted": False,
-                            "provider": None,
-                            "model_name": None,
-                            "fallback_reason": None,
-                        },
-                        planning=None,
-                        plan=None,
-                        policy=None,
-                        execution=execution,
-                        trace=trace,
-                        debug_snapshot=debug_snapshot,
-                        error=agent_error,
-                    ),
-                )
+                append_request_log(agent_input.cwd, request_record)
             except OSError:
                 pass
+            self._record_external_interop(
+                agent_input=agent_input,
+                request_id=request_id,
+                context=runtime_context,
+                execution=execution,
+            )
+            self._record_orchestration(
+                agent_input=agent_input,
+                request_id=request_id,
+                execution=execution,
+                context=runtime_context,
+            )
+            self._record_template_run(
+                agent_input=agent_input,
+                request_id=request_id,
+                structured_request=structured_request,
+                runtime_context=runtime_context,
+                plan=None,
+                policy=None,
+                execution=execution,
+            )
             payload["structured_request_error"] = exc.to_dict()
             return payload
         if intent.action == "unknown":
@@ -319,9 +785,20 @@ class FolderAgentRunner:
                 execution=execution,
                 error=agent_error,
             )
+            runtime_context = build_runtime_context(
+                agent_input=agent_input,
+                request_id=request_id,
+                structured_request=None,
+                policy=None,
+                execute_requested=execute,
+                effective_execute=effective_execute,
+                force=force,
+                approve_risky=approve_risky,
+            )
             payload = self._build_payload(
                 request_id=request_id,
                 agent_input=agent_input,
+                context=runtime_context,
                 intent=intent,
                 structured_request=None,
                 plan=None,
@@ -334,42 +811,93 @@ class FolderAgentRunner:
                 planning=None,
                 debug_understanding=debug_understanding,
             )
+            request_record = self._build_request_record(
+                request_id=request_id,
+                agent_input=agent_input,
+                context=runtime_context,
+                intent=intent,
+                structured_request=None,
+                understanding=diagnostics_dict,
+                planning=None,
+                plan=None,
+                policy=None,
+                execution=execution,
+                trace=trace,
+                debug_snapshot=debug_snapshot,
+                error=agent_error,
+            )
             try:
-                append_request_log(
-                    agent_input.cwd,
-                    self._build_request_record(
-                        request_id=request_id,
-                        agent_input=agent_input,
-                        intent=intent,
-                        understanding=diagnostics_dict,
-                        planning=None,
-                        plan=None,
-                        policy=None,
-                        execution=execution,
-                        trace=trace,
-                        debug_snapshot=debug_snapshot,
-                        error=agent_error,
-                    ),
-                )
+                append_request_log(agent_input.cwd, request_record)
             except OSError:
                 pass
+            self._record_external_interop(
+                agent_input=agent_input,
+                request_id=request_id,
+                context=runtime_context,
+                execution=execution,
+            )
+            self._record_orchestration(
+                agent_input=agent_input,
+                request_id=request_id,
+                execution=execution,
+                context=runtime_context,
+            )
+            self._record_template_run(
+                agent_input=agent_input,
+                request_id=request_id,
+                structured_request=structured_request,
+                runtime_context=runtime_context,
+                plan=None,
+                policy=None,
+                execution=execution,
+            )
             return payload
 
         try:
+            effective_execute = execute or _is_read_only_request(structured_request)
+            planning_context = build_runtime_context(
+                agent_input=agent_input,
+                request_id=request_id,
+                structured_request=structured_request,
+                policy=None,
+                execute_requested=execute,
+                effective_execute=effective_execute,
+                force=force,
+                approve_risky=approve_risky,
+            )
+            planner_contract = build_planner_context_contract(planning_context.to_dict())
             if hasattr(self.planning_service, "plan_with_diagnostics"):
-                plan, planning_diagnostics = self.planning_service.plan_with_diagnostics(
-                    request=structured_request,
-                    cwd=agent_input.cwd,
-                    execute=execute,
-                    force=force,
-                )
+                if self._planner_call_supports_hints(self.planning_service.plan_with_diagnostics):
+                    plan, planning_diagnostics = self.planning_service.plan_with_diagnostics(
+                        request=structured_request,
+                        cwd=agent_input.cwd,
+                        execute=planner_contract.execute,
+                        force=planner_contract.force,
+                        planner_hints=planner_contract.planner_hints,
+                    )
+                else:
+                    plan, planning_diagnostics = self.planning_service.plan_with_diagnostics(
+                        request=structured_request,
+                        cwd=agent_input.cwd,
+                        execute=planner_contract.execute,
+                        force=planner_contract.force,
+                    )
             else:
-                plan = self.planning_service.plan(
-                    request=structured_request,
-                    cwd=agent_input.cwd,
-                    execute=execute,
-                    force=force,
-                )
+                if self._planner_call_supports_hints(self.planning_service.plan):
+                    plan = self.planning_service.plan(
+                        request=structured_request,
+                        cwd=agent_input.cwd,
+                        execute=planner_contract.execute,
+                        force=planner_contract.force,
+                        planner_hints=planner_contract.planner_hints,
+                    )
+                else:
+                    plan = self.planning_service.plan(
+                        request=structured_request,
+                        cwd=agent_input.cwd,
+                        execute=planner_contract.execute,
+                        force=planner_contract.force,
+                    )
                 planning_diagnostics = self._planning_diagnostics_for_external_service()
             planning_dict = planning_diagnostics.to_dict()
             trace.add(
@@ -385,6 +913,10 @@ class FolderAgentRunner:
                 planner_source=plan.planner_source,
                 flow_type=plan.flow_type,
                 step_count=len(plan.steps),
+                planner_hint_status=(planning_dict or {}).get("planner_hints", {}).get("status"),
+                planner_hint_warning_count=(planning_dict or {}).get("hint_usage", {}).get("warning_count"),
+                planner_hint_reference_count=(planning_dict or {}).get("hint_usage", {}).get("reference_memory_count"),
+                planner_hint_consumed=(planning_dict or {}).get("hint_usage", {}).get("consumed"),
             )
         except PlannerServiceError as exc:
             error_info = exc.to_dict()
@@ -421,9 +953,20 @@ class FolderAgentRunner:
                 execution=execution,
                 error=agent_error,
             )
+            runtime_context = planning_context or build_runtime_context(
+                agent_input=agent_input,
+                request_id=request_id,
+                structured_request=structured_request,
+                policy=None,
+                execute_requested=execute,
+                effective_execute=effective_execute,
+                force=force,
+                approve_risky=approve_risky,
+            )
             payload = self._build_payload(
                 request_id=request_id,
                 agent_input=agent_input,
+                context=runtime_context,
                 intent=intent,
                 structured_request=structured_request,
                 plan=None,
@@ -437,31 +980,64 @@ class FolderAgentRunner:
                 debug_understanding=debug_understanding,
             )
             payload["planning_error"] = error_info
+            request_record = self._build_request_record(
+                request_id=request_id,
+                agent_input=agent_input,
+                context=runtime_context,
+                intent=intent,
+                structured_request=structured_request,
+                understanding=diagnostics_dict,
+                planning=planning_dict,
+                plan=None,
+                policy=None,
+                execution=execution,
+                trace=trace,
+                debug_snapshot=debug_snapshot,
+                error=agent_error,
+            )
             try:
-                append_request_log(
-                    agent_input.cwd,
-                    self._build_request_record(
-                        request_id=request_id,
-                        agent_input=agent_input,
-                        intent=intent,
-                        understanding=diagnostics_dict,
-                        planning=planning_dict,
-                        plan=None,
-                        policy=None,
-                        execution=execution,
-                        trace=trace,
-                        debug_snapshot=debug_snapshot,
-                        error=agent_error,
-                    ),
-                )
+                append_request_log(agent_input.cwd, request_record)
             except OSError:
                 pass
+            self._record_external_interop(
+                agent_input=agent_input,
+                request_id=request_id,
+                context=runtime_context,
+                execution=execution,
+            )
+            self._record_orchestration(
+                agent_input=agent_input,
+                request_id=request_id,
+                execution=execution,
+                context=runtime_context,
+            )
+            self._record_template_run(
+                agent_input=agent_input,
+                request_id=request_id,
+                structured_request=structured_request,
+                runtime_context=runtime_context,
+                plan=None,
+                policy=None,
+                execution=execution,
+            )
             return payload
         try:
+            policy_context = planning_context or build_runtime_context(
+                agent_input=agent_input,
+                request_id=request_id,
+                structured_request=structured_request,
+                policy=None,
+                execute_requested=execute,
+                effective_execute=effective_execute,
+                force=force,
+                approve_risky=approve_risky,
+            )
+            policy_contract = build_policy_context_contract(policy_context.to_dict())
             policy = evaluate_plan(
                 plan,
-                approve_risky=approve_risky,
                 governance_config=self.governance_config,
+                approve_risky=policy_contract.approve_risky,
+                context_summary=policy_context.to_dict(),
             )
             trace.add(
                 "policy",
@@ -472,6 +1048,19 @@ class FolderAgentRunner:
                 requires_confirmation=policy.requires_confirmation,
                 protected_path_hits=policy.protected_path_hits,
                 budget_usage=policy.budget_usage,
+                policy_signal_status=(policy.signal_usage or {}).get("available") and (policy.policy_signals or {}).get("status"),
+                policy_signal_warning_count=(policy.signal_usage or {}).get("warning_count"),
+                policy_signal_reference_count=(policy.signal_usage or {}).get("reference_memory_count"),
+                policy_signal_blocked_count=(policy.policy_signals or {}).get("recent_blocked_count"),
+                policy_signal_confirmation_history_count=(
+                    (policy.policy_signals or {}).get("recent_confirmation_required_count")
+                ),
+                pre_execution_context_status=(
+                    ((policy.confirmation or {}).get("pre_execution_context") or {}).get("status")
+                ),
+                pre_execution_similar_request_count=(
+                    ((((policy.confirmation or {}).get("pre_execution_context") or {}).get("recent_similar_requests") or {}).get("count"))
+                ),
             )
             if policy.decision == "allow":
                 if not policy.normalized_steps and policy.normalized_step is None:
@@ -499,7 +1088,21 @@ class FolderAgentRunner:
                         step_count=len(policy.normalized_steps),
                         flow_type=plan.flow_type,
                     )
-                    task = build_execution_task(policy.normalized_steps, policy_decision=policy)
+                    runtime_context = build_runtime_context(
+                        agent_input=agent_input,
+                        request_id=request_id,
+                        structured_request=structured_request,
+                        policy=policy,
+                        execute_requested=execute,
+                        effective_execute=effective_execute,
+                        force=force,
+                        approve_risky=approve_risky,
+                    )
+                    task = build_execution_task(
+                        policy.normalized_steps,
+                        policy_decision=policy,
+                        runtime_context_summary=runtime_context.to_dict(),
+                    )
                     execution = execute_task(task, governance_config=self.governance_config).to_payload()
                     trace.add(
                         "executor",
@@ -552,13 +1155,6 @@ class FolderAgentRunner:
                 details=summarize_execution_payload(execution) or {},
             )
 
-        trace.add(
-            "result",
-            str(execution.get("status", "unknown")),
-            str(execution.get("message", "")),
-            error=agent_error.to_dict() if agent_error is not None else None,
-        )
-
         debug_snapshot = build_debug_snapshot(
             raw_text=raw_text,
             structured_request=asdict(structured_request),
@@ -568,9 +1164,148 @@ class FolderAgentRunner:
             error=agent_error,
         )
 
+        if runtime_context is None:
+            runtime_context = build_runtime_context(
+                agent_input=agent_input,
+                request_id=request_id,
+                structured_request=structured_request,
+                policy=policy,
+                execute_requested=execute,
+                effective_execute=effective_execute,
+                force=force,
+                approve_risky=approve_risky,
+            )
+
+        request_record = self._build_request_record(
+            request_id=request_id,
+            agent_input=agent_input,
+            context=runtime_context,
+            intent=intent,
+            structured_request=structured_request,
+            understanding=diagnostics_dict,
+            planning=planning_dict,
+            plan=plan,
+            policy=policy,
+            execution=execution,
+            trace=trace,
+            debug_snapshot=debug_snapshot,
+            error=agent_error,
+        )
+        try:
+            append_request_log(agent_input.cwd, request_record)
+        except OSError:
+            pass
+        self._record_external_interop(
+            agent_input=agent_input,
+            request_id=request_id,
+            execution=execution,
+            context=runtime_context,
+        )
+        orchestration_run_id = self._record_orchestration(
+            agent_input=agent_input,
+            request_id=request_id,
+            execution=execution,
+            context=runtime_context,
+        )
+        post_execution_memory_summary = self._build_post_execution_memory_summary(
+            agent_input=agent_input,
+            context=runtime_context,
+            execution=execution,
+            request_id=request_id,
+            orchestration_run_id=orchestration_run_id,
+        )
+        follow_up_references = self._build_follow_up_references(
+            agent_input=agent_input,
+            context=runtime_context,
+            execution=execution,
+            request_id=request_id,
+            post_execution_memory_summary=post_execution_memory_summary,
+            orchestration_run_id=orchestration_run_id,
+        )
+        interaction_affordances = self._build_interaction_affordances(
+            agent_input=agent_input,
+            context=runtime_context,
+            request_id=request_id,
+            execution=execution,
+            post_execution_memory_summary=post_execution_memory_summary,
+            follow_up_references=follow_up_references,
+            orchestration_run_id=orchestration_run_id,
+            policy=policy,
+        )
+        user_response_context = self._build_user_response_context(
+            agent_input=agent_input,
+            context=runtime_context,
+            request_id=request_id,
+            post_execution_memory_summary=post_execution_memory_summary,
+            follow_up_references=follow_up_references,
+            orchestration_run_id=orchestration_run_id,
+        )
+        execution["post_execution_memory_summary"] = summarize_post_execution_memory_summary_payload(
+            post_execution_memory_summary
+        )
+        execution["follow_up_references"] = summarize_follow_up_references_payload(
+            follow_up_references
+        )
+        execution["interaction_affordances"] = summarize_interaction_affordances_payload(
+            interaction_affordances
+        )
+        execution_result = execution.get("result")
+        if isinstance(execution_result, dict):
+            execution_result["post_execution_memory_summary"] = summarize_post_execution_memory_summary_payload(
+                post_execution_memory_summary
+            )
+            execution_result["follow_up_references"] = summarize_follow_up_references_payload(
+                follow_up_references
+            )
+            execution_result["interaction_affordances"] = summarize_interaction_affordances_payload(
+                interaction_affordances
+            )
+        self._record_template_run(
+            agent_input=agent_input,
+            request_id=request_id,
+            structured_request=structured_request,
+            runtime_context=runtime_context,
+            plan=plan,
+            policy=policy,
+            execution=execution,
+        )
+        trace.add(
+            "post_execution",
+            str(post_execution_memory_summary.get("status", "empty")),
+            "Post-execution memory summary prepared.",
+            similar_completed_count=(
+                ((post_execution_memory_summary.get("recent_similar_completed_actions") or {}).get("count"))
+            ),
+            target_failure_count=(
+                ((post_execution_memory_summary.get("recent_target_failures") or {}).get("count"))
+            ),
+            related_reference_count=(
+                len(post_execution_memory_summary.get("reference_memory_ids", []))
+                if isinstance(post_execution_memory_summary.get("reference_memory_ids"), list)
+                else 0
+            ),
+            follow_up_reference_count=(
+                len(follow_up_references.get("reference_memory_ids", []))
+                if isinstance(follow_up_references.get("reference_memory_ids"), list)
+                else 0
+            ),
+            interaction_affordance_count=(
+                len(interaction_affordances.get("items", []))
+                if isinstance(interaction_affordances.get("items"), list)
+                else 0
+            ),
+            user_response_mode="concise",
+        )
+        trace.add(
+            "result",
+            str(execution.get("status", "unknown")),
+            str(execution.get("message", "")),
+            error=agent_error.to_dict() if agent_error is not None else None,
+        )
         payload = self._build_payload(
             request_id=request_id,
             agent_input=agent_input,
+            context=runtime_context,
             intent=intent,
             structured_request=structured_request,
             plan=plan,
@@ -582,26 +1317,11 @@ class FolderAgentRunner:
             understanding=diagnostics_dict,
             planning=planning_dict,
             debug_understanding=debug_understanding,
+            post_execution_memory_summary=post_execution_memory_summary,
+            follow_up_references=follow_up_references,
+            interaction_affordances=interaction_affordances,
+            user_response_context=user_response_context,
         )
-        try:
-            append_request_log(
-                agent_input.cwd,
-                self._build_request_record(
-                    request_id=request_id,
-                    agent_input=agent_input,
-                    intent=intent,
-                    understanding=diagnostics_dict,
-                    planning=planning_dict,
-                    plan=plan,
-                    policy=policy,
-                    execution=execution,
-                    trace=trace,
-                    debug_snapshot=debug_snapshot,
-                    error=agent_error,
-                ),
-            )
-        except OSError:
-            pass
         return payload
 
 

@@ -53,6 +53,17 @@ class ExplodingConfiguredPlannerAdapter:
         )
 
 
+class HintCapturingDeterministicPlanner:
+    def __init__(self) -> None:
+        self.last_hints = None
+
+    def __call__(self, request, cwd, execute, force, planner_hints=None):
+        from folder_agent.planner import build_plan
+
+        self.last_hints = planner_hints
+        return build_plan(request, cwd, execute, force, planner_hints=planner_hints)
+
+
 def _single_step_plan_json() -> str:
     return (
         '{"plan_version":"1.0","planner_source":"model_planner","action":"create",'
@@ -1386,6 +1397,40 @@ class PlanningServiceTests(unittest.TestCase):
         self.assertEqual(service.selection.strategy, "explicit_config")
         self.assertEqual(service.selection.selected_name, "qwen")
         self.assertEqual(service.selection.provider, "qwen")
+
+    def test_planning_service_passes_memory_aware_hints_to_deterministic_planner(self) -> None:
+        deterministic_planner = HintCapturingDeterministicPlanner()
+        service = PlanningService(
+            planner_adapter=None,
+            planner_model_config=None,
+            deterministic_planner=deterministic_planner,
+        )
+        service.planner_adapters = ()
+        service.planner_adapter = None
+
+        plan, diagnostics = service.plan_with_diagnostics(
+            StructuredRequest(
+                schema_version="1.0",
+                action="show",
+                resource_type="task",
+                target="task-1",
+            ),
+            cwd=".",
+            execute=False,
+            force=False,
+            planner_hints={
+                "status": "ready",
+                "recent_similar_request_count": 2,
+                "reference_memory_ids": ["request-req-1", "task-task-1"],
+                "warnings": ["recent_related_task_not_successful"],
+            },
+        )
+
+        self.assertEqual(deterministic_planner.last_hints["recent_similar_request_count"], 2)
+        self.assertEqual(plan.planner_hints["status"], "ready")
+        self.assertTrue(diagnostics.hint_usage["consumed"])
+        self.assertEqual(diagnostics.hint_usage["warning_count"], 1)
+        self.assertEqual(diagnostics.planner_hints["reference_memory_ids"], ["request-req-1", "task-task-1"])
 
     def test_planning_service_exposes_diagnostics_when_model_fails(self) -> None:
         config = ModelProviderConfig(

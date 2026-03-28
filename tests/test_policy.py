@@ -34,6 +34,16 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("why_risky", decision.confirmation)
         self.assertIn("budget_usage", decision.confirmation)
         self.assertIn("impact_preview", decision.confirmation)
+        self.assertEqual(decision.confirmation["collaboration"]["handoff"]["queue"], "awaiting_confirmation")
+        self.assertEqual(
+            decision.confirmation["collaboration"]["delivery"]["primary_channel"],
+            decision.confirmation["collaboration"]["handoff"]["primary_channel"],
+        )
+        self.assertIn(
+            "workspace_owner",
+            decision.confirmation["collaboration"]["permissions"]["confirm_roles"],
+        )
+        self.assertTrue(decision.confirmation["collaboration"]["sharing"]["can_reference"])
 
     def test_policy_confirmation_exposes_preview_target_scope(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -83,6 +93,98 @@ class PolicyTests(unittest.TestCase):
 
         self.assertEqual(decision.decision, "allow")
         self.assertTrue(decision.requires_confirmation)
+
+    def test_policy_decision_is_unchanged_when_plan_carries_planner_hints(self) -> None:
+        intent = AgentIntent(
+            action="delete",
+            resource_type="folder",
+            target="Demo",
+            confidence=0.9,
+            reason="understood",
+        )
+        plan = build_plan(
+            request=self._request(intent),
+            cwd=".",
+            execute=True,
+            force=False,
+            planner_hints={
+                "status": "ready",
+                "recent_similar_request_count": 2,
+                "reference_memory_ids": ["request-req-1"],
+                "warnings": ["recent_related_task_not_successful"],
+            },
+        )
+
+        decision = evaluate_plan(plan, approve_risky=False)
+
+        self.assertEqual(decision.decision, "block")
+        self.assertTrue(decision.requires_confirmation)
+        self.assertEqual(plan.planner_hints["status"], "ready")
+
+    def test_policy_can_expose_memory_aware_signals_without_changing_decision_semantics(self) -> None:
+        intent = AgentIntent(
+            action="delete",
+            resource_type="file",
+            target="notes.txt",
+            confidence=0.9,
+            reason="understood",
+        )
+        plan = build_plan(
+            request=self._request(intent),
+            cwd=".",
+            execute=True,
+            force=False,
+        )
+
+        decision = evaluate_plan(
+            plan,
+            approve_risky=False,
+            context_summary={
+                "workspace": {"request_id": "req-1", "source": "terminal"},
+                "request": {"action": "delete", "resource_type": "file", "target": "notes.txt"},
+                "policy_signals": {
+                    "status": "ready",
+                    "recent_failure_count": 2,
+                    "recent_blocked_count": 1,
+                    "recent_compensation_count": 1,
+                    "recent_confirmation_required_count": 1,
+                    "recent_delivery_instability_count": 1,
+                    "repeated_target_operation_count": 3,
+                    "reference_memory_ids": ["request-req-1", "task-task-1"],
+                    "warnings": [
+                        "recent_failure_pattern_detected",
+                        "recent_repeated_target_operation_detected",
+                    ],
+                },
+            },
+        )
+
+        self.assertEqual(decision.decision, "block")
+        self.assertTrue(decision.requires_confirmation)
+        self.assertEqual(decision.policy_signals["recent_failure_count"], 2)
+        self.assertEqual(decision.policy_signals["recent_blocked_count"], 1)
+        self.assertTrue(decision.signal_usage["consumed"])
+        self.assertIn("policy_signal_background", decision.confirmation)
+        self.assertIn("pre_execution_context", decision.confirmation)
+        self.assertEqual(decision.confirmation["pre_execution_context"]["status"], "ready")
+        self.assertGreaterEqual(
+            decision.confirmation["pre_execution_context"]["recent_related_history"]["blocked_count"],
+            1,
+        )
+        self.assertTrue(decision.confirmation["governance_attention"]["required"])
+        self.assertIn("pre_execution_context", decision.confirmation["governance_attention"])
+        self.assertIn(
+            "Recent related failures were observed for similar work.",
+            decision.confirmation["review_notes"],
+        )
+        self.assertIn(
+            "Recent related operations were policy-blocked.",
+            decision.confirmation["review_notes"],
+        )
+        self.assertIn(
+            "Recent similar work required confirmation before execution.",
+            decision.confirmation["review_notes"],
+        )
 
     def test_unknown_resource_plan_is_marked_unsupported_before_execution(self) -> None:
         plan = PlannerOutput(
@@ -204,6 +306,15 @@ class PolicyTests(unittest.TestCase):
 
         self.assertEqual(decision.decision, "allow")
         self.assertFalse(decision.requires_confirmation)
+        self.assertEqual(decision.confirmation["collaboration"]["handoff"]["queue"], "recovery_ready")
+        self.assertEqual(
+            decision.confirmation["collaboration"]["delivery"]["primary_channel"],
+            "recovery_center",
+        )
+        self.assertIn(
+            "workspace_operator",
+            decision.confirmation["collaboration"]["permissions"]["recover_roles"],
+        )
 
     def test_recent_task_listing_plan_is_allowed_without_confirmation(self) -> None:
         intent = AgentIntent(
@@ -293,6 +404,38 @@ class PolicyTests(unittest.TestCase):
         decision = evaluate_plan(plan)
 
         self.assertEqual(decision.decision, "block")
+        self.assertTrue(decision.requires_confirmation)
+
+    def test_policy_can_derive_approve_risky_from_context_summary(self) -> None:
+        intent = AgentIntent(
+            action="delete",
+            resource_type="folder",
+            target="Demo",
+            confidence=0.9,
+            reason="understood",
+        )
+        plan = build_plan(request=self._request(intent), cwd=".", execute=True, force=False)
+
+        decision = evaluate_plan(
+            plan,
+            context_summary={
+                "workspace": {
+                    "cwd": ".",
+                    "source": "terminal",
+                    "request_id": "req-delete",
+                },
+                "request": {
+                    "action": "delete",
+                    "resource_type": "folder",
+                    "target": "Demo",
+                    "execute_requested": True,
+                    "effective_execute": True,
+                    "approve_risky": True,
+                },
+            },
+        )
+
+        self.assertEqual(decision.decision, "allow")
         self.assertTrue(decision.requires_confirmation)
 
     def test_governance_blocks_base_outside_allowed_roots(self) -> None:

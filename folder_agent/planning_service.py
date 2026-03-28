@@ -1,3 +1,4 @@
+import inspect
 from dataclasses import asdict, dataclass
 from typing import Callable, Optional
 
@@ -26,6 +27,8 @@ class PlanningDiagnostics:
     attempts: tuple[dict, ...] = ()
     error: Optional[dict] = None
     selection: Optional[ModelSelectionInfo] = None
+    planner_hints: Optional[dict] = None
+    hint_usage: Optional[dict] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -114,8 +117,9 @@ class PlanningService:
         cwd: str,
         execute: bool,
         force: bool,
+        planner_hints: Optional[dict] = None,
     ) -> PlannerOutput:
-        return self.plan_with_diagnostics(request, cwd, execute, force)[0]
+        return self.plan_with_diagnostics(request, cwd, execute, force, planner_hints=planner_hints)[0]
 
     def plan_with_diagnostics(
         self,
@@ -123,7 +127,9 @@ class PlanningService:
         cwd: str,
         execute: bool,
         force: bool,
+        planner_hints: Optional[dict] = None,
     ) -> tuple[PlannerOutput, PlanningDiagnostics]:
+        normalized_hints = self._normalize_planner_hints(planner_hints)
         try:
             request = validate_structured_request(request)
         except StructuredRequestError as exc:
@@ -131,7 +137,13 @@ class PlanningService:
 
         if not self.planner_adapters:
             try:
-                plan = self.deterministic_planner(request, cwd, execute, force)
+                plan = self._invoke_deterministic_planner(
+                    request,
+                    cwd,
+                    execute,
+                    force,
+                    planner_hints=normalized_hints,
+                )
             except StructuredRequestError as exc:
                 raise PlannerServiceError(str(exc), error_info=exc.to_dict()) from exc
             return plan, PlanningDiagnostics(
@@ -142,6 +154,8 @@ class PlanningService:
                 provider=None,
                 model_name=None,
                 selection=self.selection,
+                planner_hints=normalized_hints,
+                hint_usage=self._hint_usage_payload(normalized_hints, consumed=bool(normalized_hints), mode="deterministic"),
             )
 
         adapter = self.planner_adapters[0]
@@ -184,6 +198,8 @@ class PlanningService:
                     reason="Planner runtime selected the configured planner model and failed without fallback.",
                     fallback_reason=safe_detail,
                 ),
+                planner_hints=normalized_hints,
+                hint_usage=self._hint_usage_payload(normalized_hints, consumed=False, mode="model_failed"),
             )
             raise PlannerServiceError(
                 f"Planner model request failed: {safe_detail}",
@@ -219,6 +235,8 @@ class PlanningService:
                     reason="Planner runtime selected the configured planner model and failed without fallback.",
                     fallback_reason=safe_detail,
                 ),
+                planner_hints=normalized_hints,
+                hint_usage=self._hint_usage_payload(normalized_hints, consumed=False, mode="model_failed"),
             )
             raise PlannerServiceError(
                 f"Planner model raised an unexpected error: {safe_detail}",
@@ -252,7 +270,61 @@ class PlanningService:
                 config=config,
                 reason="Planner runtime selected the configured planner model.",
             ),
+            planner_hints=normalized_hints,
+            hint_usage=self._hint_usage_payload(normalized_hints, consumed=False, mode="model_passthrough"),
         )
+
+    @staticmethod
+    def _normalize_planner_hints(planner_hints: Optional[dict]) -> dict:
+        payload = planner_hints if isinstance(planner_hints, dict) else {}
+        recent_task = payload.get("recent_related_task")
+        recent_orchestration = payload.get("recent_orchestration_delivery")
+        recent_rule_usage = payload.get("recent_rule_usage")
+        recent_template_usage = payload.get("recent_template_usage")
+        warnings = payload.get("warnings", [])
+        references = payload.get("reference_memory_ids", [])
+        return {
+            "status": str(payload.get("status", "") or "empty"),
+            "recent_similar_request_count": int(payload.get("recent_similar_request_count", 0) or 0),
+            "recent_related_task": dict(recent_task) if isinstance(recent_task, dict) else {},
+            "recent_orchestration_delivery": dict(recent_orchestration) if isinstance(recent_orchestration, dict) else {},
+            "recent_rule_usage": dict(recent_rule_usage) if isinstance(recent_rule_usage, dict) else {},
+            "recent_template_usage": dict(recent_template_usage) if isinstance(recent_template_usage, dict) else {},
+            "reference_memory_ids": [str(item) for item in references if isinstance(item, str) and item],
+            "warnings": [str(item) for item in warnings if isinstance(item, str) and item],
+        }
+
+    @staticmethod
+    def _hint_usage_payload(planner_hints: dict, *, consumed: bool, mode: str) -> dict:
+        warnings = planner_hints.get("warnings", []) if isinstance(planner_hints, dict) else []
+        references = planner_hints.get("reference_memory_ids", []) if isinstance(planner_hints, dict) else []
+        return {
+            "available": bool(planner_hints) and planner_hints.get("status") == "ready",
+            "consumed": consumed,
+            "mode": mode,
+            "warning_count": len(warnings) if isinstance(warnings, list) else 0,
+            "reference_memory_count": len(references) if isinstance(references, list) else 0,
+        }
+
+    def _invoke_deterministic_planner(
+        self,
+        request: StructuredRequest,
+        cwd: str,
+        execute: bool,
+        force: bool,
+        *,
+        planner_hints: dict,
+    ) -> PlannerOutput:
+        signature = inspect.signature(self.deterministic_planner)
+        if "planner_hints" in signature.parameters:
+            return self.deterministic_planner(
+                request,
+                cwd,
+                execute,
+                force,
+                planner_hints=planner_hints,
+            )
+        return self.deterministic_planner(request, cwd, execute, force)
 
     def _load_default_adapters(self) -> tuple[ModelPlannerAdapter, ...]:
         runtime = self.runtime_config

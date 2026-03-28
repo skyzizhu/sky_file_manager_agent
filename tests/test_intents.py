@@ -192,12 +192,131 @@ class UnderstandingLayerTests(unittest.TestCase):
         self.assertEqual(intent.resource_type, "diagnostic")
         self.assertEqual(intent.target, "metrics")
 
+    def test_detects_system_dashboard_request(self) -> None:
+        intent = infer_intent("Show system dashboard")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "system")
+
+    def test_detects_orchestration_dashboard_request(self) -> None:
+        intent = infer_intent("Show orchestration dashboard")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "orchestration")
+
+    def test_detects_retry_orchestration_request(self) -> None:
+        intent = infer_intent("Retry orchestration orch-123")
+
+        self.assertEqual(intent.action, "retry")
+        self.assertEqual(intent.resource_type, "orchestration")
+        self.assertEqual(intent.target, "orch-123")
+
+    def test_detects_compensate_orchestration_request(self) -> None:
+        intent = infer_intent("Compensate orchestration orch-456")
+
+        self.assertEqual(intent.action, "compensate")
+        self.assertEqual(intent.resource_type, "orchestration")
+        self.assertEqual(intent.target, "orch-456")
+
+    def test_detects_confirm_orchestration_receipt_request(self) -> None:
+        intent = infer_intent("Confirm receipt for orchestration orch-789")
+
+        self.assertEqual(intent.action, "confirm")
+        self.assertEqual(intent.resource_type, "orchestration")
+        self.assertEqual(intent.target, "orch-789")
+
+    def test_detects_capacity_report_request(self) -> None:
+        intent = infer_intent("Show capacity")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "capacity")
+
+    def test_detects_asset_catalog_request(self) -> None:
+        intent = infer_intent("Show asset catalog")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "assets")
+
+    def test_detects_retention_report_request(self) -> None:
+        intent = infer_intent("Show retention report")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "retention")
+
+    def test_detects_boundary_report_request(self) -> None:
+        intent = infer_intent("Show boundaries")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "boundaries")
+
+    def test_detects_distribution_report_request(self) -> None:
+        intent = infer_intent("Show delivery status")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "distribution")
+
+    def test_detects_stability_report_request(self) -> None:
+        intent = infer_intent("Show stability report")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "stability")
+
     def test_detects_task_diagnostics_request(self) -> None:
         intent = infer_intent("Show diagnostics for task batch-write-task")
 
         self.assertEqual(intent.action, "show")
         self.assertEqual(intent.resource_type, "diagnostic")
         self.assertEqual(intent.target, "batch-write-task")
+
+    def test_detects_workbench_diagnostic_request(self) -> None:
+        intent = infer_intent("Show workbench")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "workbench")
+
+    def test_detects_inbox_diagnostic_request(self) -> None:
+        intent = infer_intent("Show inbox")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "inbox")
+
+    def test_detects_recovery_center_diagnostic_request(self) -> None:
+        intent = infer_intent("Show recovery center")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "recovery")
+
+    def test_detects_schedule_dashboard_diagnostic_request(self) -> None:
+        intent = infer_intent("Show schedule dashboard")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "schedule")
+
+    def test_detects_governance_diagnostic_request(self) -> None:
+        intent = infer_intent("Show governance")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "governance")
+
+    def test_detects_interop_diagnostic_request(self) -> None:
+        intent = infer_intent("Show external connectors")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "diagnostic")
+        self.assertEqual(intent.target, "interop")
 
     def test_detects_rule_creation_request(self) -> None:
         intent = infer_intent(

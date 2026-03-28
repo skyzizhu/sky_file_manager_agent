@@ -9,6 +9,9 @@ SUPPORTED_ACTIONS = (
     "show",
     "create",
     "apply",
+    "retry",
+    "compensate",
+    "confirm",
     "rename",
     "delete",
     "copy",
@@ -21,7 +24,7 @@ SUPPORTED_ACTIONS = (
     "batch",
     "flow",
 )
-SUPPORTED_RESOURCE_TYPES = ("folder", "file", "task", "diagnostic", "rule", "template")
+SUPPORTED_RESOURCE_TYPES = ("folder", "file", "task", "diagnostic", "rule", "template", "orchestration")
 SUPPORTED_FILTER_KEYS = (
     "name_contains",
     "suffix",
@@ -1589,6 +1592,314 @@ def infer_intent(text: str) -> AgentIntent:
             target="metrics",
             confidence=0.9,
             reason="Matched a metrics-summary request.",
+        )
+
+    memory_health_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?memory(?:\s+(?:health|integrity))(?:\s+(?:report|status|summary))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if memory_health_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="memory_health",
+            confidence=0.9,
+            reason="Matched a memory-health request.",
+        )
+
+    memory_retention_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?memory(?:\s+(?:retention|cleanup))(?:\s+(?:report|plan|summary))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if memory_retention_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="memory_retention",
+            confidence=0.9,
+            reason="Matched a memory-retention request.",
+        )
+
+    memory_summary_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?memory(?:\s+(?:summary|dashboard|status))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if memory_summary_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="memory",
+            confidence=0.9,
+            reason="Matched a memory-summary request.",
+        )
+
+    system_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?system(?:\s+(?:dashboard|status|health))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if system_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="system",
+            confidence=0.9,
+            reason="Matched a system-dashboard request.",
+        )
+
+    capacity_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?capacity(?:\s+(?:report|dashboard|status))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if capacity_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="capacity",
+            confidence=0.9,
+            reason="Matched a capacity-report request.",
+        )
+
+    assets_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?assets?(?:\s+(?:catalog|inventory|dashboard))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if assets_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="assets",
+            confidence=0.9,
+            reason="Matched an asset-catalog request.",
+        )
+
+    retention_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?(?:retention|archive)(?:\s+(?:report|plan|dashboard))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if retention_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="retention",
+            confidence=0.9,
+            reason="Matched a retention-report request.",
+        )
+
+    boundaries_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?(?:boundaries|permissions|execution\s+boundaries)(?:\s+(?:report|dashboard))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if boundaries_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="boundaries",
+            confidence=0.9,
+            reason="Matched a boundary-report request.",
+        )
+
+    distribution_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?(?:distribution|delivery)(?:\s+(?:report|dashboard|status))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if distribution_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="distribution",
+            confidence=0.9,
+            reason="Matched a distribution-report request.",
+        )
+
+    stability_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?(?:stability|system\s+stability|reliability)(?:\s+(?:report|dashboard|status))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if stability_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="stability",
+            confidence=0.9,
+            reason="Matched a stability-report request.",
+        )
+
+    workbench_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?workbench(?:\s+dashboard)?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if workbench_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="workbench",
+            confidence=0.9,
+            reason="Matched a workbench request.",
+        )
+
+    inbox_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?inbox\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if inbox_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="inbox",
+            confidence=0.9,
+            reason="Matched an inbox request.",
+        )
+
+    activity_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?activity(?:\s+(?:view|feed))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if activity_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="activity",
+            confidence=0.9,
+            reason="Matched an activity-view request.",
+        )
+
+    recovery_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?(?:recovery|restore)(?:\s+(?:center|dashboard))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if recovery_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="recovery",
+            confidence=0.9,
+            reason="Matched a recovery-center request.",
+        )
+
+    schedule_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?(?:schedule|scheduler)(?:\s+(?:dashboard|panel))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if schedule_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="schedule",
+            confidence=0.9,
+            reason="Matched a schedule-dashboard request.",
+        )
+
+    governance_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?governance(?:\s+(?:dashboard|panel|summary))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if governance_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="governance",
+            confidence=0.9,
+            reason="Matched a governance-dashboard request.",
+        )
+
+    interop_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?(?:interop(?:erability)?|external(?:\s+connectors?)?|connectors?)(?:\s+(?:report|dashboard|summary|status))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if interop_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="interop",
+            confidence=0.9,
+            reason="Matched an external-interop request.",
+        )
+
+    orchestration_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?(?:orchestration|orchestrations|cross[- ]system(?:\s+chains?)?|task\s+chains?)(?:\s+(?:report|dashboard|summary|status))?\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if orchestration_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="orchestration",
+            confidence=0.9,
+            reason="Matched an orchestration-report request.",
+        )
+
+    retry_orchestration_match = re.search(
+        r"(?:retry|rerun|re-run)\s+orchestration\s+(?P<run_id>[^\s]+)\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if retry_orchestration_match:
+        return AgentIntent(
+            action="retry",
+            resource_type="orchestration",
+            target=_strip_quotes(retry_orchestration_match.group("run_id")),
+            confidence=0.92,
+            reason="Matched an orchestration retry request.",
+        )
+
+    compensate_orchestration_match = re.search(
+        r"(?:compensate|rollback|roll\s+back)\s+orchestration\s+(?P<run_id>[^\s]+)\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if compensate_orchestration_match:
+        return AgentIntent(
+            action="compensate",
+            resource_type="orchestration",
+            target=_strip_quotes(compensate_orchestration_match.group("run_id")),
+            confidence=0.92,
+            reason="Matched an orchestration compensation request.",
+        )
+
+    confirm_orchestration_receipt_match = re.search(
+        r"(?:confirm\s+(?:the\s+)?)?receipt(?:\s+for)?\s+orchestration\s+(?P<run_id>[^\s]+)\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if confirm_orchestration_receipt_match:
+        return AgentIntent(
+            action="confirm",
+            resource_type="orchestration",
+            target=_strip_quotes(confirm_orchestration_receipt_match.group("run_id")),
+            confidence=0.92,
+            reason="Matched an orchestration receipt confirmation request.",
+        )
+
+    report_match = re.search(
+        r"(?:show|get|open)\s+(?:the\s+)?(?:workbench\s+|organization\s+)?report\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if report_match:
+        return AgentIntent(
+            action="show",
+            resource_type="diagnostic",
+            target="report",
+            confidence=0.9,
+            reason="Matched a user-report request.",
         )
 
     show_task_match = re.search(

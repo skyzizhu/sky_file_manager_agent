@@ -11,9 +11,9 @@ from .task_catalog import materialize_rule_request, materialize_template_request
 
 PLANNER_VERSION = "1.0"
 PLANNER_SOURCE = "generic_intent_planner_v1"
-LOW_RISK_ACTIONS = {"list", "show", "create", "search"}
-MEDIUM_RISK_ACTIONS = {"copy", "undo"}
-HIGH_RISK_ACTIONS = {"rename", "delete", "move", "edit", "batch", "redo", "replay"}
+LOW_RISK_ACTIONS = {"list", "show", "create", "search", "confirm"}
+MEDIUM_RISK_ACTIONS = {"copy", "undo", "retry"}
+HIGH_RISK_ACTIONS = {"rename", "delete", "move", "edit", "batch", "redo", "replay", "compensate"}
 SUPPORTED_RISK_LEVELS = {"low", "medium", "high"}
 
 
@@ -43,6 +43,7 @@ class PlannerOutput:
     dry_run: bool = True
     summary: str = ""
     is_multi_step: bool = False
+    planner_hints: Dict[str, object] = field(default_factory=dict)
 
 
 def _resolve_base(base: str) -> str:
@@ -157,6 +158,7 @@ def _with_summary_prefix(plan: PlannerOutput, prefix: str) -> PlannerOutput:
         dry_run=plan.dry_run,
         summary=f"{prefix}: {plan.summary}" if plan.summary else prefix,
         is_multi_step=plan.is_multi_step,
+        planner_hints=dict(plan.planner_hints),
     )
 
 
@@ -264,32 +266,40 @@ def planner_output_from_payload(payload: Dict[str, object]) -> Optional[PlannerO
         dry_run=dry_run,
         summary=str(payload.get("summary", "")),
         is_multi_step=is_multi_step,
+        planner_hints=dict(payload.get("planner_hints", {})) if isinstance(payload.get("planner_hints"), dict) else {},
     )
 
 
-def build_plan(request: StructuredRequest, cwd: str, execute: bool, force: bool) -> PlannerOutput:
+def build_plan(
+    request: StructuredRequest,
+    cwd: str,
+    execute: bool,
+    force: bool,
+    planner_hints: Optional[Dict[str, object]] = None,
+) -> PlannerOutput:
     request = validate_structured_request(request)
 
     base = _resolve_base(cwd)
+    normalized_hints = dict(planner_hints) if isinstance(planner_hints, dict) else {}
 
     if request.action == "apply" and request.resource_type == "rule":
         materialized_request = materialize_rule_request(base, request.target or "", request)
         return _with_summary_prefix(
-            build_plan(materialized_request, cwd, execute, force),
+            build_plan(materialized_request, cwd, execute, force, planner_hints=normalized_hints),
             f"rule {request.target or ''}",
         )
 
     if request.action == "apply" and request.resource_type == "template":
         materialized_request = materialize_template_request(request)
         return _with_summary_prefix(
-            build_plan(materialized_request, cwd, execute, force),
+            build_plan(materialized_request, cwd, execute, force, planner_hints=normalized_hints),
             f"template {request.target or ''}",
         )
 
     risk_level = _risk_level_for_action(request.action)
     requires_confirmation = risk_level == "high"
 
-    if request.resource_type in {"rule", "template"}:
+    if request.resource_type in {"rule", "template", "orchestration"}:
         summary = f"{request.action} {request.resource_type}"
         if request.target:
             summary += f" {request.target}"
@@ -310,8 +320,8 @@ def build_plan(request: StructuredRequest, cwd: str, execute: bool, force: bool)
                 "force": force,
                 "dry_run": not execute,
             },
-            risk_level="low",
-            requires_confirmation=False,
+            risk_level=risk_level,
+            requires_confirmation=requires_confirmation,
             summary=summary,
         )
         return PlannerOutput(
@@ -320,11 +330,12 @@ def build_plan(request: StructuredRequest, cwd: str, execute: bool, force: bool)
             action=request.action,
             resource_type=request.resource_type,
             steps=[step],
-            risk_level="low",
-            requires_confirmation=False,
+            risk_level=risk_level,
+            requires_confirmation=requires_confirmation,
             dry_run=not execute,
             summary=summary,
             is_multi_step=False,
+            planner_hints=normalized_hints,
         )
 
     if request.action == "flow":
@@ -462,6 +473,7 @@ def build_plan(request: StructuredRequest, cwd: str, execute: bool, force: bool)
             dry_run=not execute,
             summary=summary,
             is_multi_step=True,
+            planner_hints=normalized_hints,
         )
 
     arguments: Dict[str, object] = {
@@ -548,4 +560,5 @@ def build_plan(request: StructuredRequest, cwd: str, execute: bool, force: bool)
         dry_run=not execute,
         summary=summary,
         is_multi_step=False,
+        planner_hints=normalized_hints,
     )

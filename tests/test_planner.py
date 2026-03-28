@@ -96,6 +96,42 @@ class PlannerTests(unittest.TestCase):
             self.assertEqual(plan.steps[0].arguments["preview_targets"], ["notes.txt"])
             self.assertTrue(plan.steps[0].arguments["search_metadata"]["truncated"])
 
+    def test_planner_can_attach_memory_aware_hints_without_changing_core_semantics(self) -> None:
+        intent = AgentIntent(
+            action="delete",
+            resource_type="file",
+            target="notes.txt",
+            confidence=0.9,
+            reason="understood",
+        )
+
+        plan = build_plan(
+            request=self._request(intent),
+            cwd=".",
+            execute=True,
+            force=False,
+            planner_hints={
+                "status": "ready",
+                "recent_similar_request_count": 3,
+                "recent_related_task": {
+                    "memory_id": "task-task-1",
+                    "task_id": "task-1",
+                    "status": "failed",
+                    "outcome": "execution_failed",
+                },
+                "reference_memory_ids": ["request-req-1", "task-task-1"],
+                "warnings": ["recent_related_task_not_successful"],
+            },
+        )
+
+        self.assertEqual(plan.action, "delete")
+        self.assertEqual(plan.resource_type, "file")
+        self.assertEqual(plan.risk_level, "high")
+        self.assertTrue(plan.requires_confirmation)
+        self.assertEqual(plan.steps[0].arguments["target"], "notes.txt")
+        self.assertEqual(plan.planner_hints["recent_similar_request_count"], 3)
+        self.assertIn("request-req-1", plan.planner_hints["reference_memory_ids"])
+
     def test_apply_template_materializes_to_regular_plan(self) -> None:
         intent = AgentIntent(
             action="apply",

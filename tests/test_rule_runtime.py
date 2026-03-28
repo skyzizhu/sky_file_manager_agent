@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from folder_agent.governance import GovernanceConfig
+from folder_agent.memory_layer import list_memory_records_by_type
 from folder_agent.rule_runtime import list_rule_runs, run_due_rules, run_rule, show_rule_run
 from folder_agent.task_catalog import (
     diff_rule_versions,
@@ -122,6 +123,11 @@ class RuleRuntimeTests(unittest.TestCase):
             self.assertEqual(latest_run["rule_name"], "copy_txt")
             loaded_run = show_rule_run(base, latest_run["run_id"])
             self.assertTrue(loaded_run.success)
+            memory_runs = list_memory_records_by_type(base, "rule_run", limit=5)
+            self.assertEqual(len(memory_runs), 2)
+            self.assertEqual(memory_runs[0]["payload"]["run_id"], latest_run["run_id"])
+            self.assertEqual(memory_runs[0]["payload"]["rule_name"], "copy_txt")
+            self.assertIn("execution_summary", memory_runs[0]["payload"])
             shown = show_rule(base, "copy_txt")
             self.assertEqual(shown.metadata["rule"]["last_run"]["rule_name"], "copy_txt")
 

@@ -18,11 +18,13 @@ from folder_core.operations import (
 
 from .executor import build_execution_task, execute_task
 from .governance import GovernanceConfig, load_governance_config
+from .memory_layer import safe_record_rule_run_memory
 from .observability import (
     summarize_execution_payload,
     summarize_plan_payload,
     summarize_policy_payload,
 )
+from .orchestration_runtime import register_orchestration_run
 from .planner import build_plan
 from .policy import evaluate_plan
 from .structured_request import StructuredRequest, StructuredRequestError, validate_structured_request
@@ -164,6 +166,7 @@ def _persist_rule_run(base: Path, record: RuleRunRecord) -> None:
     temp_path = path.with_suffix(".json.tmp")
     temp_path.write_text(json.dumps(record.to_dict(), indent=2), encoding="utf-8")
     temp_path.replace(path)
+    safe_record_rule_run_memory(base, record.to_dict())
 
 
 def _load_rule_run(base: Path, path: Path) -> Optional[Dict[str, object]]:
@@ -494,6 +497,19 @@ def run_rule(
             report=report,
         )
         _persist_rule_run(normalized_base, run_record)
+        if not dry_run and trigger != "manual":
+            try:
+                register_orchestration_run(
+                    normalized_base,
+                    origin_kind="rule",
+                    origin_ref=definition.name,
+                    request_id=run_record.run_id,
+                    execution_payload={"status": "blocked", "message": run_record.message},
+                    trigger_source=trigger,
+                    metadata={"rule_name": definition.name, "rule_trigger": trigger},
+                )
+            except OSError:
+                pass
         update_rule_runtime_state(
             normalized_base,
             definition.name,
@@ -539,6 +555,19 @@ def run_rule(
         report=report,
     )
     _persist_rule_run(normalized_base, run_record)
+    if not dry_run and (trigger != "manual" or execution_result.status in {"failed", "error", "partial_failed", "blocked"}):
+        try:
+            register_orchestration_run(
+                normalized_base,
+                origin_kind="rule",
+                origin_ref=definition.name,
+                request_id=run_record.run_id,
+                execution_payload=execution_payload,
+                trigger_source=trigger,
+                metadata={"rule_name": definition.name, "rule_trigger": trigger},
+            )
+        except OSError:
+            pass
     update_rule_runtime_state(
         normalized_base,
         definition.name,

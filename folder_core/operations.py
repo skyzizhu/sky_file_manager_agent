@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from folder_agent.context_layer import normalize_context_summary
+
 MAX_EDIT_FILE_SIZE_BYTES = 1024 * 1024
 MAX_CONTENT_SEARCH_FILE_SIZE_BYTES = 256 * 1024
 CONTENT_SEARCH_CHUNK_SIZE_BYTES = 64 * 1024
@@ -131,6 +133,7 @@ class TaskRuntimeRecord:
     governance_protected_path_hits: List[str] = field(default_factory=list)
     rollback_supported: bool = False
     rolled_back_at: Optional[str] = None
+    runtime_context_summary: Dict[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, object]:
         return asdict(self)
@@ -239,6 +242,7 @@ def _load_task_runtime_payload(path: Path) -> Dict[str, object]:
 
 def _load_task_runtime_record(path: Path) -> TaskRuntimeRecord:
     payload = _load_task_runtime_payload(path)
+    payload["runtime_context_summary"] = normalize_context_summary(payload.get("runtime_context_summary"))
     try:
         return TaskRuntimeRecord(**payload)
     except TypeError as exc:
@@ -250,7 +254,9 @@ def save_task_runtime(base: Path, record: TaskRuntimeRecord) -> None:
     _ensure_runtime_layout(normalized_base)
     path = _task_runtime_path(normalized_base, record.task_id)
     temp_path = path.with_suffix(".json.tmp")
-    payload = json.dumps(record.to_dict(), indent=2)
+    record_payload = record.to_dict()
+    record_payload["runtime_context_summary"] = normalize_context_summary(record_payload.get("runtime_context_summary"))
+    payload = json.dumps(record_payload, indent=2)
     try:
         temp_path.write_text(payload, encoding="utf-8")
         temp_path.replace(path)
@@ -315,6 +321,7 @@ def _task_runtime_public_summary(
         "journal_entry_count": len(entries),
         "step_results": list(record.step_results),
         "result": dict(record.result),
+        "context": dict(record.runtime_context_summary),
         "governance": {
             "risk_level": record.governance_risk_level,
             "policy_profile": record.governance_policy_profile,
@@ -374,6 +381,8 @@ def _merge_task_surface_summary(
 
     if runtime_record.status in RUNTIME_STATUS_OVERRIDE_TASK_SUMMARY:
         merged["status"] = runtime_record.status
+    if runtime_record.runtime_context_summary:
+        merged["context"] = dict(runtime_record.runtime_context_summary)
 
     return merged
 
@@ -415,6 +424,7 @@ def _build_runtime_only_task_detail(
         "can_resume": runtime_summary["can_resume"],
         "runtime_status": record.status,
         "runtime": runtime_summary,
+        "context": dict(record.runtime_context_summary),
         "items": [
             {
                 "step_id": item.get("step_id"),

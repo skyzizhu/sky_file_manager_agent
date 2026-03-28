@@ -15,6 +15,7 @@ from folder_agent.executor import (
 )
 from folder_agent.governance import GovernanceConfig
 from folder_agent.intents import AgentIntent
+from folder_agent.memory_layer import get_memory_record, list_memory_records_by_type
 from folder_agent.observability import show_task_diagnostics
 from folder_agent.planner import build_plan
 from folder_agent.policy import evaluate_plan
@@ -63,6 +64,105 @@ class ExecutorTests(unittest.TestCase):
             self.assertEqual(result.files, ["report.txt"])
             self.assertEqual(result.to_payload()["outcome"], "success")
             self.assertEqual(result.to_payload()["step_results"][0]["files"], ["report.txt"])
+            memory_records = list_memory_records_by_type(base, "task", limit=5)
+            self.assertEqual(len(memory_records), 1)
+            self.assertTrue(memory_records[0]["lineage"]["task_id"])
+            self.assertEqual(
+                memory_records[0]["lineage"]["task_id"],
+                memory_records[0]["payload"]["task_id"],
+            )
+            self.assertEqual(memory_records[0]["payload"]["status"], "executed")
+            self.assertIn("execution_summary", memory_records[0]["payload"])
+            self.assertIn("runtime_context_summary", memory_records[0]["payload"])
+
+    def test_executor_task_memory_write_failure_does_not_break_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            create_file(base, "report.txt")
+            plan = build_plan(
+                request=self._request(AgentIntent(
+                    action="search",
+                    resource_type="file",
+                    filters={"suffix": "txt"},
+                    confidence=0.9,
+                    reason="understood",
+                )),
+                cwd=tmpdir,
+                execute=True,
+                force=False,
+            )
+            decision = evaluate_plan(plan, approve_risky=True)
+
+            with mock.patch("folder_agent.executor.safe_record_task_memory", return_value=None):
+                result = execute_task(build_execution_task(decision.normalized_steps))
+
+            self.assertEqual(result.status, "executed")
+            self.assertEqual(result.files, ["report.txt"])
+            self.assertEqual(list_memory_records_by_type(base, "task", limit=5), [])
+
+    def test_executor_persists_bootstrapped_memory_context_into_task_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            plan = build_plan(
+                request=self._request(
+                    AgentIntent(
+                        action="create",
+                        resource_type="file",
+                        target="memory.txt",
+                        confidence=0.9,
+                        reason="understood",
+                    )
+                ),
+                cwd=tmpdir,
+                execute=True,
+                force=False,
+            )
+            decision = evaluate_plan(plan, approve_risky=True)
+            runtime_context_summary = {
+                "workspace": {
+                    "cwd": tmpdir,
+                    "source": "terminal",
+                    "session_id": "sess-memory",
+                    "request_id": "req-memory",
+                },
+                "request": {
+                    "action": "create",
+                    "resource_type": "file",
+                    "target": "memory.txt",
+                    "execute_requested": True,
+                    "effective_execute": True,
+                },
+                "memory": {
+                    "status": "ready",
+                    "item_count": 1,
+                    "anchors": {"action": "create", "resource_type": "file", "target": "memory.txt", "workspace_cwd": tmpdir},
+                    "items": [
+                        {
+                            "memory_id": "request-seed",
+                            "memory_type": "request",
+                            "matched_on": ["workspace", "action", "resource_type", "target"],
+                            "action": "create",
+                            "resource_type": "file",
+                            "target": "memory.txt",
+                            "status": "executed",
+                        }
+                    ],
+                },
+            }
+
+            result = execute_task(
+                build_execution_task(
+                    decision.normalized_steps,
+                    runtime_context_summary=runtime_context_summary,
+                )
+            )
+
+            self.assertEqual(result.status, "executed")
+            runtime = load_task_runtime(base, result.result["task_id"])
+            self.assertIsNotNone(runtime)
+            assert runtime is not None
+            self.assertEqual(runtime.runtime_context_summary["memory"]["item_count"], 1)
+            self.assertEqual(runtime.runtime_context_summary["memory"]["items"][0]["memory_id"], "request-seed")
 
     def test_executor_contract_multi_step_flow_returns_bound_step_results(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -353,20 +453,67 @@ class ExecutorTests(unittest.TestCase):
 
             self.assertEqual(result.status, "dry-run")
             self.assertEqual(result.result["preview"]["status"], "ready")
+            self.assertIn("pre_execution_context", result.result["preview"])
+            self.assertIn(
+                result.result["preview"]["pre_execution_context"]["status"],
+                {"empty", "ready"},
+            )
             self.assertEqual(result.result["source_task_id"], created.task_id)
             self.assertFalse((base / "notes.txt").exists())
 
     def test_executor_can_execute_redo_by_task_id_with_new_task_linkage(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             base = resolve_base(tmpdir)
-            created = create_file(base, "notes.txt")
-            undo_task(base, created.task_id or "")
+            created_plan = build_plan(
+                request=self._request(
+                    AgentIntent(
+                        action="create",
+                        resource_type="file",
+                        target="notes.txt",
+                        confidence=0.9,
+                        reason="understood",
+                    )
+                ),
+                cwd=tmpdir,
+                execute=True,
+                force=False,
+            )
+            created_decision = evaluate_plan(created_plan, approve_risky=True)
+            created_result = execute_task(
+                build_execution_task(
+                    created_decision.normalized_steps,
+                    policy_decision=created_decision,
+                    runtime_context_summary={
+                        "workspace": {
+                            "cwd": tmpdir,
+                            "source": "external",
+                            "session_id": "sess-create",
+                            "request_id": "req-create",
+                        },
+                        "request": {
+                            "action": "create",
+                            "resource_type": "file",
+                            "target": "notes.txt",
+                            "execute_requested": True,
+                            "effective_execute": True,
+                            "force": False,
+                            "approve_risky": False,
+                        },
+                        "connectors": {
+                            "delivery_connector_name": "delivery_drop",
+                            "bundle_name": "notes-sync",
+                        },
+                    },
+                )
+            )
+            created_task_id = created_result.result["task_id"]
+            undo_task(base, created_task_id)
             plan = build_plan(
                 request=self._request(
                     AgentIntent(
                         action="redo",
                         resource_type="task",
-                        target=created.task_id,
+                        target=created_task_id,
                         confidence=0.9,
                         reason="understood",
                     )
@@ -377,13 +524,54 @@ class ExecutorTests(unittest.TestCase):
             )
             decision = evaluate_plan(plan, approve_risky=True)
 
-            result = execute_task(build_execution_task(decision.normalized_steps))
+            result = execute_task(
+                build_execution_task(
+                    decision.normalized_steps,
+                    runtime_context_summary={
+                        "workspace": {
+                            "cwd": tmpdir,
+                            "source": "terminal",
+                            "session_id": "sess-redo",
+                            "request_id": "req-redo",
+                        },
+                        "request": {
+                            "action": "redo",
+                            "resource_type": "task",
+                            "target": created_task_id,
+                            "execute_requested": True,
+                            "effective_execute": True,
+                            "force": False,
+                            "approve_risky": True,
+                        },
+                    },
+                )
+            )
 
             self.assertEqual(result.status, "executed")
             self.assertTrue((base / "notes.txt").exists())
-            self.assertNotEqual(result.result["task_id"], created.task_id)
+            self.assertNotEqual(result.result["task_id"], created_task_id)
             detail = show_task_detail(base, result.result["task_id"]).metadata["task"]
-            self.assertEqual(detail["redone_from_task_id"], created.task_id)
+            runtime = load_task_runtime(base, result.result["task_id"])
+            self.assertIsNotNone(runtime)
+            self.assertEqual(detail["redone_from_task_id"], created_task_id)
+            self.assertEqual(detail["context"]["workspace"]["request_id"], "req-redo")
+            self.assertEqual(detail["context"]["workspace"]["source"], "terminal")
+            self.assertEqual(detail["context"]["request"]["action"], "create")
+            self.assertTrue(detail["context"]["request"]["execute_requested"])
+            self.assertTrue(detail["context"]["request"]["effective_execute"])
+            self.assertTrue(detail["context"]["request"]["approve_risky"])
+            self.assertEqual(detail["context"]["connectors"]["delivery_connector_name"], "delivery_drop")
+            self.assertEqual(detail["context"]["lineage"]["relation_type"], "redo")
+            self.assertEqual(detail["context"]["lineage"]["source_task_id"], created_task_id)
+            self.assertEqual(detail["context"]["lineage"]["source_request_id"], "req-create")
+            self.assertEqual(detail["context"]["lineage"]["source_workspace_source"], "external")
+            self.assertEqual(runtime.runtime_context_summary["lineage"]["source_task_id"], created_task_id)
+            derived_memory = get_memory_record(base, f"task-{result.result['task_id']}")
+            self.assertIsNotNone(derived_memory)
+            assert derived_memory is not None
+            self.assertEqual(derived_memory["lineage"]["parent_memory_id"], f"task-{created_task_id}")
+            self.assertIn(f"request-req-redo", derived_memory["lineage"]["related_memory_ids"])
+            self.assertIn(f"request-req-create", derived_memory["lineage"]["related_memory_ids"])
 
     def test_executor_replay_preview_blocks_when_current_environment_conflicts(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -645,7 +833,25 @@ class ExecutorTests(unittest.TestCase):
             )
             decision = evaluate_plan(plan, approve_risky=True)
 
-            executed = execute_task(build_execution_task(decision.normalized_steps, policy_decision=decision))
+            executed = execute_task(
+                build_execution_task(
+                    decision.normalized_steps,
+                    policy_decision=decision,
+                    runtime_context_summary={
+                        "workspace": {
+                            "cwd": tmpdir,
+                            "source": "external",
+                            "session_id": "sess-diag",
+                            "request_id": "req-diag",
+                        },
+                        "request": {
+                            "action": "create",
+                            "resource_type": "file",
+                            "target": "notes.txt",
+                        },
+                    },
+                )
+            )
             task_id = executed.result["task_id"]
 
             diagnostics = show_task_diagnostics(tmpdir, task_id)
@@ -656,6 +862,18 @@ class ExecutorTests(unittest.TestCase):
             self.assertEqual(payload["execution_summary"]["status"], payload["task"]["status"])
             self.assertEqual(payload["task"]["task_id"], task_id)
             self.assertIsNotNone(payload["task_runtime"])
+            self.assertEqual(payload["task"]["context"]["workspace"]["source"], "external")
+            self.assertEqual(payload["task_runtime"]["context"]["workspace"]["request_id"], "req-diag")
+            self.assertEqual(payload["memory"]["anchor"]["task_id"], task_id)
+            self.assertEqual(payload["memory"]["anchor"]["request_id"], "req-diag")
+            self.assertGreaterEqual(payload["memory"]["counts"]["by_type"]["task"], 1)
+            self.assertIn("related_memory", payload)
+            self.assertEqual(payload["related_memory"]["anchor"]["task_id"], task_id)
+            self.assertEqual(payload["related_memory"]["status"], "ready")
+            related_item = payload["related_memory"]["items"][0]
+            self.assertIn("memory_id", related_item)
+            self.assertIn("relation", related_item)
+            self.assertNotIn("payload", related_item)
 
     def test_executor_batch_delete_blocks_predictable_missing_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -233,6 +233,13 @@ def _normalize_structured_request_fields(
                     code="unsupported_combination",
                     field_name="target",
                 )
+        elif normalized_resource_type == "orchestration":
+            if original_target is not None:
+                raise StructuredRequestError(
+                    "Orchestration listings do not accept explicit targets.",
+                    code="unsupported_combination",
+                    field_name="target",
+                )
     elif normalized_action == "show" and normalized_resource_type == "diagnostic":
         if not normalized_target:
             raise StructuredRequestError(
@@ -273,10 +280,31 @@ def _normalize_structured_request_fields(
             normalized_rename_template = None
             normalized_content = None
             normalized_edit_mode = None
-    elif normalized_action == "show" and normalized_resource_type in {"rule", "template"}:
+    elif normalized_action == "show" and normalized_resource_type in {"rule", "template", "orchestration"}:
         if not normalized_target:
             raise StructuredRequestError(
                 f"Show {normalized_resource_type} requires an explicit target.",
+                code="missing_required_field",
+                field_name="target",
+            )
+        normalized_new_target = None
+        normalized_filters = {}
+        normalized_flow_type = None
+        normalized_batch_action = None
+        normalized_batch_targets = []
+        normalized_rename_template = None
+        normalized_content = None
+        normalized_edit_mode = None
+    elif normalized_action in {"retry", "compensate", "confirm"}:
+        if normalized_resource_type != "orchestration":
+            raise StructuredRequestError(
+                f"{normalized_action.title()} is only supported for orchestration resources.",
+                code="unsupported_combination",
+                field_name="resource_type",
+            )
+        if not normalized_target:
+            raise StructuredRequestError(
+                f"{normalized_action.title()} orchestration requires an explicit run_id target.",
                 code="missing_required_field",
                 field_name="target",
             )

@@ -53,7 +53,29 @@ from folder_core.operations import (
 )
 
 from .governance import GovernanceConfig, load_governance_config
+from .external_runtime import build_external_interop_report
+from .context_layer import (
+    as_context_summary,
+    build_executor_context_contract,
+    build_inherited_context_summary,
+    build_pre_execution_context_summary,
+    build_planner_context_contract,
+    read_task_runtime_context_summary,
+)
+from .memory_layer import (
+    build_memory_health_report,
+    build_memory_retention_report,
+    build_memory_summary,
+    safe_record_task_memory,
+)
 from .observability import build_health_report, build_metrics_report, show_task_diagnostics
+from .orchestration_runtime import (
+    build_orchestration_report,
+    compensate_orchestration_run,
+    confirm_orchestration_receipt,
+    retry_orchestration_run,
+    show_orchestration_run,
+)
 from .planner import build_plan as build_planner_output
 from .policy import (
     PolicyDecision,
@@ -65,7 +87,26 @@ from .policy import (
     revalidate_task_control_step,
 )
 from .structured_request import StructuredRequest
+from .system_runtime import (
+    build_asset_catalog,
+    build_boundary_report,
+    build_capacity_report,
+    build_distribution_report,
+    build_retention_report,
+    build_stability_report,
+    build_system_dashboard,
+    build_system_dashboard_with_memory_exclusions,
+)
 from .task_catalog import list_rules, list_templates, save_rule, show_rule, show_template
+from .workbench import (
+    build_activity_view,
+    build_governance_dashboard,
+    build_inbox_view,
+    build_recovery_center,
+    build_schedule_dashboard,
+    build_user_report,
+    build_workbench_report,
+)
 
 
 @dataclass(frozen=True)
@@ -81,6 +122,8 @@ class ExecutionTask:
     governance_policy_profile: str = "balanced"
     governance_confirmation_reasons: List[str] = field(default_factory=list)
     governance_protected_path_hits: List[str] = field(default_factory=list)
+    governance_approval_granted: bool = False
+    runtime_context_summary: Dict[str, object] = field(default_factory=dict)
 
 
 @dataclass
@@ -245,6 +288,7 @@ def _task_runtime_record(
         governance_protected_path_hits=list(task.governance_protected_path_hits),
         rollback_supported=_task_is_mutating(task) and bool(task_journal_entries(_task_base(task), task_id)),
         rolled_back_at=rolled_back_at,
+        runtime_context_summary=dict(task.runtime_context_summary),
     )
 
 
@@ -260,20 +304,22 @@ def _persist_task_runtime(
     created_at: Optional[str] = None,
     rolled_back_at: Optional[str] = None,
 ) -> None:
+    runtime_record = _task_runtime_record(
+        task_id=task_id,
+        task=task,
+        status=status,
+        message=message,
+        current_step_index=current_step_index,
+        context=context,
+        result=result,
+        created_at=created_at,
+        rolled_back_at=rolled_back_at,
+    )
     save_task_runtime(
         _task_base(task),
-        _task_runtime_record(
-            task_id=task_id,
-            task=task,
-            status=status,
-            message=message,
-            current_step_index=current_step_index,
-            context=context,
-            result=result,
-            created_at=created_at,
-            rolled_back_at=rolled_back_at,
-        ),
+        runtime_record,
     )
+    safe_record_task_memory(_task_base(task), runtime_record)
 
 
 def _step_result_from_payload(payload: Dict[str, object]) -> StepExecutionResult:
@@ -309,6 +355,8 @@ def _deserialize_execution_task(payload: Dict[str, object]) -> ExecutionTask:
         governance_policy_profile=str(payload.get("governance_policy_profile", "balanced")),
         governance_confirmation_reasons=list(payload.get("governance_confirmation_reasons", [])),
         governance_protected_path_hits=list(payload.get("governance_protected_path_hits", [])),
+        governance_approval_granted=bool(payload.get("governance_approval_granted", False)),
+        runtime_context_summary=as_context_summary(payload.get("runtime_context_summary")),
     )
 
 
@@ -316,7 +364,10 @@ def build_execution_task(
     steps: List[PolicyExecutionStep],
     *,
     policy_decision: Optional[PolicyDecision] = None,
+    runtime_context_summary: Optional[Dict[str, object]] = None,
 ) -> ExecutionTask:
+    normalized_runtime_context = as_context_summary(runtime_context_summary)
+    executor_contract = build_executor_context_contract(normalized_runtime_context)
     first_step = steps[0] if steps else None
     is_multi_step = len(steps) > 1
     action = first_step.action if first_step is not None else ""
@@ -356,6 +407,16 @@ def build_execution_task(
         governance_protected_path_hits=list(
             policy_decision.protected_path_hits if policy_decision is not None else []
         ),
+        governance_approval_granted=(
+            executor_contract.approval_granted
+            if runtime_context_summary is not None
+            else bool(
+                policy_decision is not None
+                and policy_decision.decision == "allow"
+                and policy_decision.requires_confirmation
+            )
+        ),
+        runtime_context_summary=normalized_runtime_context,
     )
 
 
@@ -535,6 +596,7 @@ def _preview_execution_task(
     governance_config: Optional[GovernanceConfig] = None,
 ) -> Dict[str, object]:
     governance_config = governance_config or load_governance_config()
+    pre_execution_context = build_pre_execution_context_summary(task.runtime_context_summary)
     allow_bound_replace = _allows_bound_edit_mode(task, "replace")
     allow_bound_write = _allows_bound_edit_mode(task, "write")
     previews: List[Dict[str, object]] = []
@@ -563,6 +625,7 @@ def _preview_execution_task(
                     "status": "completed_noop",
                     "executable": True,
                     "reasons": [],
+                    "pre_execution_context": pre_execution_context,
                     "step_previews": previews,
                 }
             continue
@@ -637,6 +700,7 @@ def _preview_execution_task(
         "status": "ready" if executable else "blocked",
         "executable": executable,
         "reasons": reasons,
+        "pre_execution_context": pre_execution_context,
         "step_previews": previews,
     }
 
@@ -679,21 +743,49 @@ def _execute_task_control(
     *,
     preview: bool,
     governance_config: GovernanceConfig,
+    current_task: Optional[ExecutionTask] = None,
 ) -> TaskExecutionResult:
+    base = resolve_base(step.base)
     materialized, error_result = _materialize_control_request(step)
     if error_result is not None or materialized is None:
         return error_result or TaskExecutionResult(status="failed", message="Task control materialization failed.")
 
     inner_request = _structured_request_from_materialized(materialized)
+    source_runtime = load_task_runtime(base, materialized.source_task_id)
+    source_context_summary = (
+        read_task_runtime_context_summary(source_runtime.to_dict())
+        if source_runtime is not None
+        else {}
+    )
+    current_context_summary = (
+        current_task.runtime_context_summary
+        if current_task is not None
+        else {}
+    )
+    inherited_context_summary = build_inherited_context_summary(
+        current_summary=current_context_summary,
+        source_summary=source_context_summary,
+        action=inner_request.action,
+        resource_type=inner_request.resource_type,
+        flow_type=inner_request.flow_type,
+        target=inner_request.target,
+        execute_requested=not preview,
+        effective_execute=not preview,
+        force=step.force,
+        approve_risky=True,
+        relation_type="redo" if step.action == "redo" else "replay",
+        source_task_id=materialized.source_task_id,
+    )
+    planner_contract = build_planner_context_contract(inherited_context_summary)
     inner_plan = build_planner_output(
         request=inner_request,
         cwd=step.base,
-        execute=True,
-        force=step.force,
+        execute=planner_contract.execute,
+        force=planner_contract.force,
     )
     inner_policy = evaluate_plan(
         inner_plan,
-        approve_risky=True,
+        context_summary=inherited_context_summary,
         governance_config=governance_config,
     )
     if inner_policy.decision != "allow":
@@ -723,8 +815,25 @@ def _execute_task_control(
                 )
             ],
         )
-
-    inner_task = build_execution_task(inner_policy.normalized_steps, policy_decision=inner_policy)
+    inner_task = build_execution_task(
+        inner_policy.normalized_steps,
+        policy_decision=inner_policy,
+        runtime_context_summary=build_inherited_context_summary(
+            current_summary=inherited_context_summary,
+            source_summary=source_context_summary,
+            decision=inner_policy.decision,
+            policy_profile=inner_policy.policy_profile,
+            effective_risk_level=inner_policy.effective_risk_level,
+            requires_confirmation=inner_policy.requires_confirmation,
+            approval_granted=bool(
+                inner_policy.decision == "allow" and inner_policy.requires_confirmation
+            ),
+            protected_path_hits=inner_policy.protected_path_hits,
+            collaboration=inner_policy.confirmation.get("collaboration", {}),
+            relation_type="redo" if step.action == "redo" else "replay",
+            source_task_id=materialized.source_task_id,
+        ),
+    )
     if materialized.existing_only:
         adjusted_steps = [
             replace(
@@ -891,8 +1000,10 @@ def _run_single_operation(
     step: PolicyExecutionStep,
     *,
     task_id: Optional[str] = None,
+    runtime_context_summary: Optional[Dict[str, object]] = None,
 ) -> OperationResult:
     base = resolve_base(step.base)
+    execution_contract = build_executor_context_contract(runtime_context_summary or {})
     if step.resource_type == "task":
         if step.action == "list":
             if step.target == "recent_undoable":
@@ -910,11 +1021,72 @@ def _run_single_operation(
             return undo_task(base, step.target or "")
 
     if step.resource_type == "diagnostic":
+        operational_request_id = execution_contract.request_id
+        operational_task_id = task_id or ""
+        operational_run_id = getattr(execution_contract, "orchestration_run_id", "")
         if step.action == "show":
             if step.target == "health":
                 return build_health_report(base)
             if step.target == "metrics":
                 return build_metrics_report(base)
+            if step.target == "memory":
+                return build_memory_summary(
+                    base,
+                    exclude_request_id=operational_request_id,
+                    exclude_task_id=operational_task_id,
+                    exclude_run_id=operational_run_id,
+                )
+            if step.target == "memory_health":
+                return build_memory_health_report(
+                    base,
+                    exclude_request_id=operational_request_id,
+                    exclude_task_id=operational_task_id,
+                    exclude_run_id=operational_run_id,
+                )
+            if step.target == "memory_retention":
+                return build_memory_retention_report(
+                    base,
+                    exclude_request_id=operational_request_id,
+                    exclude_task_id=operational_task_id,
+                    exclude_run_id=operational_run_id,
+                )
+            if step.target == "system":
+                return build_system_dashboard_with_memory_exclusions(
+                    base,
+                    exclude_request_id=operational_request_id,
+                    exclude_task_id=operational_task_id,
+                    exclude_run_id=operational_run_id,
+                )
+            if step.target == "capacity":
+                return build_capacity_report(base)
+            if step.target == "assets":
+                return build_asset_catalog(base)
+            if step.target == "retention":
+                return build_retention_report(base)
+            if step.target == "boundaries":
+                return build_boundary_report(base)
+            if step.target == "distribution":
+                return build_distribution_report(base)
+            if step.target == "stability":
+                return build_stability_report(base)
+            if step.target == "workbench":
+                return build_workbench_report(base)
+            if step.target == "inbox":
+                return build_inbox_view(base)
+            if step.target == "activity":
+                return build_activity_view(base)
+            if step.target == "recovery":
+                return build_recovery_center(base)
+            if step.target == "schedule":
+                return build_schedule_dashboard(base)
+            if step.target == "governance":
+                return build_governance_dashboard(base)
+            if step.target in {"interop", "connectors", "external"}:
+                return build_external_interop_report(base)
+            if step.target in {"orchestration", "orchestrations", "chains"}:
+                return build_orchestration_report(base)
+            if step.target == "report":
+                return build_user_report(base)
             return show_task_diagnostics(base, step.target or "")
 
     if step.resource_type == "rule":
@@ -930,6 +1102,20 @@ def _run_single_operation(
             return list_templates(base)
         if step.action == "show":
             return show_template(base, step.target or "")
+
+    if step.resource_type == "orchestration":
+        if step.action == "show":
+            return show_orchestration_run(base, step.target or "")
+        if step.action == "retry":
+            return retry_orchestration_run(base, step.target or "")
+        if step.action == "compensate":
+            return compensate_orchestration_run(
+                base,
+                step.target or "",
+                approve=execution_contract.approval_granted,
+            )
+        if step.action == "confirm":
+            return confirm_orchestration_receipt(base, step.target or "")
 
     if step.resource_type == "file":
         if step.action == "list":
@@ -1494,7 +1680,11 @@ def _execute_task_internal(
                     step_results=list(context.step_results),
                 )
 
-        operation_result = _run_single_operation(step, task_id=task_id if step.action in {"create", "delete", "rename", "move", "copy", "edit"} else None)
+        operation_result = _run_single_operation(
+            step,
+            task_id=task_id if step.action in {"create", "delete", "rename", "move", "copy", "edit"} else None,
+            runtime_context_summary=task.runtime_context_summary,
+        )
         step_result = _operation_result_to_step_result(step, operation_result)
         _stamp_task_governance_metadata(
             step.base,
@@ -1610,6 +1800,7 @@ def execute_task(
             task.steps[0],
             preview=task.dry_run,
             governance_config=governance_config,
+            current_task=task,
         )
 
     context = ExecutionContext()

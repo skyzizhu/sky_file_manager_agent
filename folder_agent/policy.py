@@ -4,6 +4,12 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from folder_core.operations import inspect_undo_task_scope
+from .context_layer import (
+    build_collaboration_context,
+    build_governance_context,
+    build_pre_execution_context_summary,
+    build_policy_context_contract,
+)
 from .governance import GovernanceConfig, load_governance_config, normalize_relative_protected_paths, resolve_allowed_roots
 from .planner import PlanStep, PlannerOutput
 
@@ -12,6 +18,12 @@ POLICY_VERSION = "1.0"
 POLICY_SOURCE = "generic_policy_v1"
 BATCH_TARGET_LIMIT = 20
 RUNTIME_DIR_NAME = ".folder_agent_runtime"
+WORKSPACE_VIEW_ROLES = ["workspace_viewer", "workspace_operator", "workspace_owner"]
+WORKSPACE_EDIT_ROLES = ["workspace_operator", "workspace_owner"]
+WORKSPACE_CONFIRM_ROLES = ["workspace_owner"]
+WORKSPACE_RECOVER_ROLES = ["workspace_operator", "workspace_owner"]
+RECOVERY_ACTIONS = {"undo", "redo", "replay", "compensate"}
+MUTATING_ACTIONS = {"create", "apply", "rename", "delete", "copy", "move", "edit", "batch", "flow", "retry", "compensate"}
 
 
 @dataclass(frozen=True)
@@ -58,6 +70,8 @@ class PolicyDecision:
     normalized_steps: List[PolicyExecutionStep] = field(default_factory=list)
     checks_applied: List[str] = field(default_factory=list)
     deferred_checks: List[str] = field(default_factory=list)
+    policy_signals: Dict[str, object] = field(default_factory=dict)
+    signal_usage: Dict[str, object] = field(default_factory=dict)
 
 
 def _normalize_step(step: PlanStep) -> PolicyExecutionStep:
@@ -123,6 +137,163 @@ def _path_hits_protection(name: str, config: GovernanceConfig) -> bool:
     if normalized_relative and normalized_relative in set(normalize_relative_protected_paths(config)):
         return True
     return False
+
+
+def _policy_collaboration_payload(
+    *,
+    action: str,
+    effective_risk_level: str,
+    requires_confirmation: bool,
+    blocked: bool,
+) -> Dict[str, object]:
+    mutating = action in MUTATING_ACTIONS
+    recoverable = action in RECOVERY_ACTIONS
+    if blocked:
+        queue = "policy_review"
+        required_action = "review_policy_block"
+        assignee_role = "workspace_owner"
+        primary_channel = "governance_dashboard"
+    elif requires_confirmation:
+        queue = "awaiting_confirmation"
+        required_action = "confirm_execution"
+        assignee_role = "workspace_owner" if effective_risk_level in {"high", "critical"} else "workspace_operator"
+        primary_channel = "workspace_inbox"
+    elif recoverable:
+        queue = "recovery_ready"
+        required_action = "review_recovery"
+        assignee_role = "workspace_operator"
+        primary_channel = "recovery_center"
+    else:
+        queue = "ready_for_execution"
+        required_action = "execute"
+        assignee_role = "workspace_operator" if mutating else "workspace_viewer"
+        primary_channel = "workbench_activity"
+
+    return build_collaboration_context(
+        workspace_scope="current_workspace",
+        view_roles=list(WORKSPACE_VIEW_ROLES),
+        edit_roles=list(WORKSPACE_EDIT_ROLES if mutating or recoverable else []),
+        confirm_roles=list(WORKSPACE_CONFIRM_ROLES if requires_confirmation else []),
+        recover_roles=list(WORKSPACE_RECOVER_ROLES if recoverable or mutating else []),
+        action_owner_role="workspace_operator" if mutating else "workspace_viewer",
+        approval_owner_role="workspace_owner" if requires_confirmation else "",
+        recovery_owner_role="workspace_operator" if recoverable or mutating else "",
+        queue=queue,
+        required_action=required_action,
+        assignee_role=assignee_role,
+        primary_channel=primary_channel,
+        sharing_scope="workspace_only",
+        can_reference=True,
+        can_forward_within_workspace=True,
+        requires_workspace_access=True,
+    )
+
+
+def build_orchestration_governance(
+    *,
+    origin_kind: str,
+    execution_status: str,
+    delivery_configured: bool,
+    receipt_pending: bool,
+    retryable: bool,
+    compensation_available: bool,
+    blocked: bool = False,
+) -> Dict[str, object]:
+    risk_level = "low"
+    if delivery_configured or origin_kind in {"external_request", "external_trigger"}:
+        risk_level = "medium"
+    if compensation_available or blocked:
+        risk_level = "high"
+
+    if blocked:
+        queue = "policy_review"
+        required_action = "review_policy_block"
+        assignee_role = "workspace_owner"
+        primary_channel = "governance_dashboard"
+        approval_required = True
+        approval_state = "policy_blocked"
+    elif compensation_available:
+        queue = "orchestration_compensation"
+        required_action = "review_compensation"
+        assignee_role = "workspace_operator"
+        primary_channel = "recovery_center"
+        approval_required = True
+        approval_state = "awaiting_confirmation"
+    elif retryable:
+        queue = "orchestration_retry"
+        required_action = "retry_delivery"
+        assignee_role = "workspace_operator"
+        primary_channel = "interop_dashboard"
+        approval_required = False
+        approval_state = "not_required"
+    elif receipt_pending:
+        queue = "await_external_receipt"
+        required_action = "confirm_receipt"
+        assignee_role = "workspace_operator"
+        primary_channel = "interop_dashboard"
+        approval_required = False
+        approval_state = "not_required"
+    elif execution_status in {"failed", "error", "partial_failed"}:
+        queue = "failed_execution"
+        required_action = "investigate"
+        assignee_role = "workspace_operator"
+        primary_channel = "workspace_inbox"
+        approval_required = False
+        approval_state = "not_required"
+    else:
+        queue = "completed"
+        required_action = "none"
+        assignee_role = ""
+        primary_channel = "workbench_activity"
+        approval_required = False
+        approval_state = "not_required"
+
+    confirm_roles = list(WORKSPACE_CONFIRM_ROLES if approval_required else [])
+    recover_roles = list(WORKSPACE_RECOVER_ROLES if compensation_available else [])
+    secondary_channels = {"workbench_activity", primary_channel}
+    if primary_channel != "workspace_inbox" and queue != "completed":
+        secondary_channels.add("workspace_inbox")
+    if primary_channel != "governance_dashboard" and (approval_required or blocked):
+        secondary_channels.add("governance_dashboard")
+    if compensation_available:
+        secondary_channels.add("recovery_center")
+    if delivery_configured or receipt_pending or retryable:
+        secondary_channels.add("interop_dashboard")
+
+    return build_governance_context(
+        risk_level=risk_level,
+        approval_required=approval_required,
+        approval_state=approval_state,
+        collaboration=build_collaboration_context(
+            workspace_scope="current_workspace",
+            view_roles=list(WORKSPACE_VIEW_ROLES),
+            edit_roles=list(WORKSPACE_EDIT_ROLES),
+            confirm_roles=confirm_roles,
+            recover_roles=recover_roles,
+            action_owner_role="workspace_operator",
+            approval_owner_role="workspace_owner" if approval_required else "",
+            recovery_owner_role="workspace_operator" if compensation_available else "",
+            queue=queue,
+            required_action=required_action,
+            assignee_role=assignee_role,
+            primary_channel=primary_channel,
+            sharing_scope="workspace_only",
+            can_reference=True,
+            can_forward_within_workspace=True,
+            requires_workspace_access=True,
+            secondary_channels=sorted(secondary_channels),
+            audience_roles=sorted(
+                {
+                    *WORKSPACE_VIEW_ROLES,
+                    *WORKSPACE_EDIT_ROLES,
+                    *confirm_roles,
+                    *recover_roles,
+                    assignee_role,
+                }
+                - {""}
+            ),
+        ),
+    )
 
 
 def _max_existing_subtree_depth(base: Path, step: PolicyExecutionStep) -> int:
@@ -268,6 +439,12 @@ def _build_governance_snapshot(
             "impact_preview": impact_preview,
             "blocked": blocked,
             "confirmable": requires_confirmation and not blocked,
+            "collaboration": _policy_collaboration_payload(
+                action=primary_step.action if primary_step is not None else "",
+                effective_risk_level=effective_risk_level,
+                requires_confirmation=requires_confirmation,
+                blocked=blocked,
+            ),
         },
     }
 
@@ -285,6 +462,108 @@ def _governance_snapshot(
         normalized_steps=normalized_steps,
         config=config,
     )
+
+
+def _normalize_policy_signals(payload: object) -> Dict[str, object]:
+    signals = payload if isinstance(payload, dict) else {}
+    warnings = signals.get("warnings", [])
+    references = signals.get("reference_memory_ids", [])
+    return {
+        "status": str(signals.get("status", "") or "empty"),
+        "recent_failure_count": int(signals.get("recent_failure_count", 0) or 0),
+        "recent_blocked_count": int(signals.get("recent_blocked_count", 0) or 0),
+        "recent_compensation_count": int(signals.get("recent_compensation_count", 0) or 0),
+        "recent_confirmation_required_count": int(
+            signals.get("recent_confirmation_required_count", 0) or 0
+        ),
+        "recent_delivery_instability_count": int(
+            signals.get("recent_delivery_instability_count", 0) or 0
+        ),
+        "repeated_target_operation_count": int(
+            signals.get("repeated_target_operation_count", 0) or 0
+        ),
+        "reference_memory_ids": [str(item) for item in references if isinstance(item, str) and item],
+        "warnings": [str(item) for item in warnings if isinstance(item, str) and item],
+    }
+
+
+def _signal_usage_payload(signals: Dict[str, object]) -> Dict[str, object]:
+    warnings = signals.get("warnings", []) if isinstance(signals, dict) else []
+    references = signals.get("reference_memory_ids", []) if isinstance(signals, dict) else []
+    return {
+        "available": bool(signals) and str(signals.get("status", "")) == "ready",
+        "consumed": bool(signals) and str(signals.get("status", "")) == "ready",
+        "warning_count": len(warnings) if isinstance(warnings, list) else 0,
+        "reference_memory_count": len(references) if isinstance(references, list) else 0,
+        "mode": "explanation_only",
+    }
+
+
+def _signal_background(signals: Dict[str, object]) -> Dict[str, object]:
+    return {
+        "recent_failure_count": int(signals.get("recent_failure_count", 0) or 0),
+        "recent_blocked_count": int(signals.get("recent_blocked_count", 0) or 0),
+        "recent_compensation_count": int(signals.get("recent_compensation_count", 0) or 0),
+        "recent_confirmation_required_count": int(
+            signals.get("recent_confirmation_required_count", 0) or 0
+        ),
+        "recent_delivery_instability_count": int(
+            signals.get("recent_delivery_instability_count", 0) or 0
+        ),
+        "repeated_target_operation_count": int(
+            signals.get("repeated_target_operation_count", 0) or 0
+        ),
+        "reference_memory_ids": list(signals.get("reference_memory_ids", [])),
+        "warnings": list(signals.get("warnings", [])),
+    }
+
+
+def _apply_policy_signals_to_governance(governance: Dict[str, object], signals: Dict[str, object]) -> Dict[str, object]:
+    enriched = dict(governance)
+    confirmation = dict(enriched.get("confirmation", {}))
+    why_risky = list(confirmation.get("why_risky", []))
+    attention_reasons: List[str] = []
+    warnings = [str(item) for item in signals.get("warnings", []) if isinstance(item, str) and item]
+    if int(signals.get("recent_failure_count", 0) or 0) > 0:
+        attention_reasons.append("Recent related failures were observed for similar work.")
+    if int(signals.get("recent_blocked_count", 0) or 0) > 0:
+        attention_reasons.append("Recent related operations were policy-blocked.")
+    if int(signals.get("recent_compensation_count", 0) or 0) > 0:
+        attention_reasons.append("Recent compensation or rollback activity was observed.")
+    if int(signals.get("recent_confirmation_required_count", 0) or 0) > 0:
+        attention_reasons.append("Recent similar work required confirmation before execution.")
+    if int(signals.get("recent_delivery_instability_count", 0) or 0) > 0:
+        attention_reasons.append("Recent orchestration delivery instability was observed.")
+    if int(signals.get("repeated_target_operation_count", 0) or 0) > 1:
+        attention_reasons.append("This target has been operated on repeatedly in recent history.")
+    for reason in attention_reasons:
+        if reason not in why_risky:
+            why_risky.append(reason)
+    confirmation["why_risky"] = why_risky
+    confirmation["policy_signal_background"] = _signal_background(signals)
+    confirmation["review_notes"] = attention_reasons
+    confirmation["governance_attention"] = {
+        "required": bool(attention_reasons),
+        "reasons": attention_reasons,
+        "warnings": warnings,
+    }
+    enriched["confirmation"] = confirmation
+    return enriched
+
+
+def _attach_pre_execution_context(
+    governance: Dict[str, object],
+    pre_execution_context: Dict[str, object],
+) -> Dict[str, object]:
+    enriched = dict(governance)
+    confirmation = dict(enriched.get("confirmation", {}))
+    confirmation["pre_execution_context"] = dict(pre_execution_context)
+    attention = confirmation.get("governance_attention", {})
+    attention_payload = dict(attention) if isinstance(attention, dict) else {}
+    attention_payload["pre_execution_context"] = dict(pre_execution_context)
+    confirmation["governance_attention"] = attention_payload
+    enriched["confirmation"] = confirmation
+    return enriched
 
 
 def _undo_governance_snapshot(
@@ -388,6 +667,12 @@ def _undo_governance_snapshot(
             },
             "blocked": blocked,
             "confirmable": requires_confirmation and not blocked,
+            "collaboration": _policy_collaboration_payload(
+                action=step.action,
+                effective_risk_level=effective_risk_level,
+                requires_confirmation=requires_confirmation,
+                blocked=blocked,
+            ),
         },
     }
 
@@ -405,7 +690,32 @@ def _decision(
     confirmation: Optional[Dict[str, object]] = None,
     checks_applied: Optional[List[str]] = None,
     deferred_checks: Optional[List[str]] = None,
+    policy_signals: Optional[Dict[str, object]] = None,
+    signal_usage: Optional[Dict[str, object]] = None,
 ) -> PolicyDecision:
+    confirmation_payload = confirmation or {}
+    derived_signals = policy_signals or {}
+    if not derived_signals and isinstance(confirmation_payload, dict):
+        background = confirmation_payload.get("policy_signal_background", {})
+        if isinstance(background, dict):
+            derived_signals = {
+                "status": "ready" if any(background.values()) else "empty",
+                **background,
+            }
+    derived_usage = signal_usage or {}
+    if not derived_usage and isinstance(confirmation_payload, dict):
+        attention = confirmation_payload.get("governance_attention", {})
+        if isinstance(attention, dict):
+            warnings = attention.get("warnings", [])
+            derived_usage = {
+                "available": bool(derived_signals),
+                "consumed": bool(derived_signals),
+                "warning_count": len(warnings) if isinstance(warnings, list) else 0,
+                "reference_memory_count": len(derived_signals.get("reference_memory_ids", []))
+                if isinstance(derived_signals, dict)
+                else 0,
+                "mode": "explanation_only",
+            }
     return PolicyDecision(
         policy_version=POLICY_VERSION,
         policy_source=POLICY_SOURCE,
@@ -416,11 +726,13 @@ def _decision(
         policy_profile=policy_profile,
         protected_path_hits=protected_path_hits or [],
         budget_usage=budget_usage or {},
-        confirmation=confirmation or {},
+        confirmation=confirmation_payload,
         normalized_step=normalized_steps[0] if normalized_steps else None,
         normalized_steps=normalized_steps,
         checks_applied=checks_applied or [],
         deferred_checks=deferred_checks or [],
+        policy_signals=derived_signals,
+        signal_usage=derived_usage,
     )
 
 
@@ -967,10 +1279,18 @@ def revalidate_task_control_step(
 
 def evaluate_plan(
     plan: PlannerOutput,
-    approve_risky: bool = False,
+    approve_risky: Optional[bool] = None,
     governance_config: Optional[GovernanceConfig] = None,
+    context_summary: object = None,
 ) -> PolicyDecision:
     governance_config = governance_config or load_governance_config()
+    policy_contract = None
+    if approve_risky is None and context_summary is not None:
+        policy_contract = build_policy_context_contract(context_summary)
+        approve_risky = policy_contract.approve_risky
+    elif context_summary is not None:
+        policy_contract = build_policy_context_contract(context_summary)
+    approve_risky = bool(approve_risky)
     checks_applied = [
         "non_empty_steps",
         "resource_execution_support",
@@ -1001,6 +1321,13 @@ def evaluate_plan(
     normalized_steps = [_normalize_step(step) for step in plan.steps]
     normalized_step = normalized_steps[0]
     governance = _governance_snapshot(plan, normalized_steps, governance_config)
+    policy_signals = _normalize_policy_signals(
+        policy_contract.policy_signals if policy_contract is not None else {}
+    )
+    pre_execution_context = build_pre_execution_context_summary(context_summary)
+    signal_usage = _signal_usage_payload(policy_signals)
+    governance = _apply_policy_signals_to_governance(governance, policy_signals)
+    governance = _attach_pre_execution_context(governance, pre_execution_context)
 
     for step in normalized_steps:
         if step.action in {"undo", "redo", "replay"}:
@@ -1155,6 +1482,33 @@ def evaluate_plan(
                 return _decision(
                     "block",
                     ["Template detail lookup requires a non-empty template name."],
+                    normalized_steps,
+                    effective_risk_level=governance["effective_risk_level"],
+                    policy_profile=governance["policy_profile"],
+                    protected_path_hits=governance["protected_path_hits"],
+                    budget_usage=governance["budget_usage"],
+                    confirmation=governance["confirmation"],
+                    checks_applied=checks_applied,
+                    deferred_checks=deferred_checks,
+                )
+        elif step.resource_type == "orchestration":
+            if step.action not in {"show", "retry", "compensate", "confirm"}:
+                return _decision(
+                    "unsupported",
+                    ["Orchestration resources currently support only show/retry/compensate/confirm actions."],
+                    normalized_steps,
+                    effective_risk_level=governance["effective_risk_level"],
+                    policy_profile=governance["policy_profile"],
+                    protected_path_hits=governance["protected_path_hits"],
+                    budget_usage=governance["budget_usage"],
+                    confirmation=governance["confirmation"],
+                    checks_applied=checks_applied,
+                    deferred_checks=deferred_checks,
+                )
+            if not step.target or not step.target.strip():
+                return _decision(
+                    "block",
+                    ["Orchestration actions require a non-empty orchestration run_id."],
                     normalized_steps,
                     effective_risk_level=governance["effective_risk_level"],
                     policy_profile=governance["policy_profile"],

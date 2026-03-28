@@ -19,6 +19,21 @@ from folder_core.operations import (
 
 from .errors import AgentError
 from .governance import GovernanceConfig, load_governance_config
+from .context_layer import (
+    build_interaction_affordances,
+    build_follow_up_references,
+    build_post_execution_memory_summary,
+    build_user_response_context,
+    normalize_interaction_affordances,
+    normalize_user_response_render_mode,
+    normalize_follow_up_references,
+    normalize_user_response_context,
+    render_user_response_context,
+    read_request_log_context_summary,
+    read_task_detail_context_summary,
+    read_task_runtime_context_summary,
+)
+from .memory_layer import build_memory_lineage, safe_record_request_memory, stitch_memory_lineage
 from .model_adapter import summarize_model_error_text
 from .model_config import ModelConfigError, RoleRuntimeConfig, load_runtime_model_config
 
@@ -149,6 +164,17 @@ def _sanitize_confirmation_payload(value: Any) -> Any:
                 redacted_preview.get("preview_targets")
             )
         sanitized["impact_preview"] = redacted_preview
+    if "pre_execution_context" in sanitized:
+        sanitized["pre_execution_context"] = summarize_pre_execution_context_payload(
+            sanitized.get("pre_execution_context")
+        )
+    governance_attention = sanitized.get("governance_attention")
+    if isinstance(governance_attention, dict) and "pre_execution_context" in governance_attention:
+        redacted_attention = dict(governance_attention)
+        redacted_attention["pre_execution_context"] = summarize_pre_execution_context_payload(
+            redacted_attention.get("pre_execution_context")
+        )
+        sanitized["governance_attention"] = redacted_attention
     return sanitized
 
 
@@ -239,6 +265,8 @@ def _sanitize_planning_payload(payload: Optional[Dict[str, Any]]) -> Optional[Di
     if isinstance(attempts, list):
         sanitized["attempts"] = [_sanitize_model_attempt(attempt, stage="planner") for attempt in attempts if isinstance(attempt, dict)]
     sanitized["error"] = _sanitize_model_error_dict(sanitized.get("error"), stage="planner")
+    sanitized["planner_hints"] = summarize_planner_hints_payload(sanitized.get("planner_hints"))
+    sanitized["hint_usage"] = _sanitize_runtime_value(sanitized.get("hint_usage"), field_name="hint_usage")
     return sanitized
 
 
@@ -304,6 +332,201 @@ def _sanitize_debug_snapshot_payload(payload: Optional[Dict[str, Any]]) -> Optio
     return {
         key: _sanitize_runtime_value(value, field_name=key)
         for key, value in payload.items()
+    }
+
+
+def sanitize_memory_record_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return payload
+    sanitized = dict(payload)
+    if "structured_request" in sanitized:
+        sanitized["structured_request"] = sanitize_structured_request_payload(sanitized.get("structured_request"))
+    if "plan_summary" in sanitized:
+        sanitized["plan_summary"] = summarize_plan_payload(sanitized.get("plan_summary"))
+    if "policy_summary" in sanitized:
+        sanitized["policy_summary"] = summarize_policy_payload(sanitized.get("policy_summary"))
+    if "execution_summary" in sanitized:
+        sanitized["execution_summary"] = summarize_execution_payload(sanitized.get("execution_summary"))
+        execution_summary = sanitized.get("execution_summary")
+        if isinstance(execution_summary, dict):
+            execution_summary = dict(execution_summary)
+            execution_summary["message"] = _sanitize_summary_text(execution_summary.get("message"))
+            sanitized["execution_summary"] = execution_summary
+    for key in ("delivery_summary", "receipt_summary", "compensation_summary", "retry_summary", "linkage", "input_summary", "origin"):
+        if key in sanitized:
+            sanitized[key] = _sanitize_runtime_value(sanitized.get(key), field_name=key)
+    return {
+        key: _sanitize_runtime_value(value, field_name=key)
+        for key, value in sanitized.items()
+    }
+
+
+def sanitize_memory_lineage_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return payload
+    records = payload.get("records", [])
+    sanitized_records: List[Dict[str, Any]] = []
+    if isinstance(records, list):
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            sanitized_records.append(
+                {
+                    "memory_id": record.get("memory_id"),
+                    "memory_type": record.get("memory_type"),
+                    "created_at": record.get("created_at"),
+                    "updated_at": record.get("updated_at"),
+                    "lineage": _sanitize_runtime_value(record.get("lineage"), field_name="lineage"),
+                    "context_summary": _sanitize_runtime_value(record.get("context_summary"), field_name="context_summary"),
+                    "payload": sanitize_memory_record_payload(record.get("payload")),
+                }
+            )
+    related_records = payload.get("related_records", [])
+    sanitized_related_records: List[Dict[str, Any]] = []
+    if isinstance(related_records, list):
+        sanitized_related_records = summarize_memory_records(related_records, limit=len(related_records))
+    return {
+        "anchor": _sanitize_runtime_value(payload.get("anchor"), field_name="anchor"),
+        "seed_memory_id": _sanitize_runtime_value(payload.get("seed_memory_id"), field_name="seed_memory_id"),
+        "records": sanitized_records,
+        "related_records": sanitized_related_records,
+        "by_type": _sanitize_runtime_value(payload.get("counts", {}).get("by_type", {}), field_name="by_type"),
+        "counts": _sanitize_runtime_value(payload.get("counts"), field_name="counts"),
+        "related_counts": _sanitize_runtime_value(payload.get("related_counts"), field_name="related_counts"),
+    }
+
+
+def summarize_memory_records(records: List[Dict[str, Any]], *, limit: int = 10) -> List[Dict[str, Any]]:
+    summarized: List[Dict[str, Any]] = []
+    for record in records[: max(limit, 0)]:
+        if not isinstance(record, dict):
+            continue
+        summarized.append(
+            {
+                "memory_id": record.get("memory_id"),
+                "memory_type": record.get("memory_type"),
+                "created_at": record.get("created_at"),
+                "updated_at": record.get("updated_at"),
+                "lineage": _sanitize_runtime_value(record.get("lineage"), field_name="lineage"),
+                "context_summary": _sanitize_runtime_value(record.get("context_summary"), field_name="context_summary"),
+                "payload": sanitize_memory_record_payload(record.get("payload")),
+            }
+        )
+    return summarized
+
+
+def _compact_memory_lineage(lineage: Any) -> Dict[str, Any]:
+    if not isinstance(lineage, dict):
+        return {
+            "relation_type": "",
+            "request_id": "",
+            "task_id": "",
+            "run_id": "",
+            "source_task_id": "",
+            "parent_memory_id": "",
+            "related_memory_ids": [],
+        }
+    related_memory_ids = lineage.get("related_memory_ids", [])
+    if not isinstance(related_memory_ids, list):
+        related_memory_ids = []
+    return {
+        "relation_type": str(lineage.get("relation_type", "") or ""),
+        "request_id": str(lineage.get("request_id", "") or ""),
+        "task_id": str(lineage.get("task_id", "") or ""),
+        "run_id": str(lineage.get("run_id", "") or ""),
+        "source_task_id": str(lineage.get("source_task_id", "") or ""),
+        "parent_memory_id": str(lineage.get("parent_memory_id", "") or ""),
+        "related_memory_ids": [str(item) for item in related_memory_ids if isinstance(item, str) and item],
+    }
+
+
+def compact_memory_record_summary(record: Dict[str, Any]) -> Dict[str, Any]:
+    lineage = _compact_memory_lineage(record.get("lineage"))
+    payload = sanitize_memory_record_payload(record.get("payload"))
+    payload_dict = payload if isinstance(payload, dict) else {}
+    execution_summary = payload_dict.get("execution_summary", {})
+    execution_dict = execution_summary if isinstance(execution_summary, dict) else {}
+    input_summary = payload_dict.get("input_summary", {})
+    input_dict = input_summary if isinstance(input_summary, dict) else {}
+    structured_request = payload_dict.get("structured_request", {})
+    structured_request_dict = structured_request if isinstance(structured_request, dict) else {}
+    target = (
+        structured_request_dict.get("target")
+        or payload_dict.get("target")
+        or input_dict.get("target")
+        or ""
+    )
+    return {
+        "memory_id": record.get("memory_id"),
+        "memory_type": record.get("memory_type"),
+        "created_at": record.get("created_at"),
+        "updated_at": record.get("updated_at"),
+        "relation": lineage,
+        "status": (
+            execution_dict.get("status")
+            or payload_dict.get("status")
+            or payload_dict.get("receipt_status")
+            or ""
+        ),
+        "outcome": (
+            execution_dict.get("outcome")
+            or payload_dict.get("execution_status")
+            or payload_dict.get("status")
+            or ""
+        ),
+        "action": (
+            structured_request_dict.get("action")
+            or payload_dict.get("action")
+            or ""
+        ),
+        "resource_type": (
+            structured_request_dict.get("resource_type")
+            or payload_dict.get("resource_type")
+            or ""
+        ),
+        "target": target,
+        "connector_name": (
+            payload_dict.get("connector_name")
+            or payload_dict.get("delivery_summary", {}).get("connector_name")
+            if isinstance(payload_dict.get("delivery_summary"), dict)
+            else payload_dict.get("connector_name")
+        ),
+        "rule_name": payload_dict.get("rule_name") or "",
+        "template_name": payload_dict.get("template_name") or "",
+    }
+
+
+def build_compact_memory_view(
+    base: Path,
+    *,
+    memory_id: str = "",
+    request_id: str = "",
+    task_id: str = "",
+    run_id: str = "",
+    limit: int = 8,
+) -> Dict[str, Any]:
+    lineage = sanitize_memory_lineage_payload(
+        build_memory_lineage(
+            base,
+            memory_id=memory_id,
+            request_id=request_id,
+            task_id=task_id,
+            run_id=run_id,
+            limit=max(limit, 1),
+        )
+    ) or {}
+    records = lineage.get("records", [])
+    related_records = lineage.get("related_records", [])
+    records_list = records if isinstance(records, list) else []
+    related_list = related_records if isinstance(related_records, list) else []
+    return {
+        "status": "ready" if records_list or related_list else "empty",
+        "anchor": lineage.get("anchor", {}),
+        "seed_memory_id": lineage.get("seed_memory_id", ""),
+        "counts": lineage.get("counts", {"total": 0, "by_type": {}}),
+        "related_counts": lineage.get("related_counts", {"total": 0, "by_type": {}}),
+        "items": [compact_memory_record_summary(record) for record in records_list[: max(limit, 0)]],
+        "recent_related": [compact_memory_record_summary(record) for record in related_list[: max(limit, 0)]],
     }
 
 
@@ -387,6 +610,7 @@ def summarize_plan_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[s
         "requires_confirmation": payload.get("requires_confirmation"),
         "max_batch_size": max_batch_size,
         "preview_target_count": preview_target_count,
+        "planner_hints": summarize_planner_hints_payload(payload.get("planner_hints")),
         "summary": _sanitize_summary_text(payload.get("summary")),
     }
 
@@ -402,6 +626,218 @@ def summarize_policy_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict
         "protected_path_hits": list(payload.get("protected_path_hits", [])),
         "budget_usage": dict(payload.get("budget_usage", {})),
         "confirmation": _sanitize_confirmation_payload(payload.get("confirmation", {})),
+        "policy_signals": _sanitize_runtime_value(payload.get("policy_signals"), field_name="policy_signals"),
+        "signal_usage": _sanitize_runtime_value(payload.get("signal_usage"), field_name="signal_usage"),
+    }
+
+
+def summarize_planner_hints_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return payload
+    warnings = payload.get("warnings", [])
+    references = payload.get("reference_memory_ids", [])
+    return {
+        "status": payload.get("status"),
+        "recent_similar_request_count": payload.get("recent_similar_request_count", 0),
+        "recent_related_task": _sanitize_runtime_value(payload.get("recent_related_task"), field_name="recent_related_task"),
+        "recent_orchestration_delivery": _sanitize_runtime_value(
+            payload.get("recent_orchestration_delivery"),
+            field_name="recent_orchestration_delivery",
+        ),
+        "recent_rule_usage": _sanitize_runtime_value(payload.get("recent_rule_usage"), field_name="recent_rule_usage"),
+        "recent_template_usage": _sanitize_runtime_value(
+            payload.get("recent_template_usage"),
+            field_name="recent_template_usage",
+        ),
+        "reference_memory_ids": list(references) if isinstance(references, list) else [],
+        "warnings": list(warnings) if isinstance(warnings, list) else [],
+    }
+
+
+def summarize_pre_execution_context_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return payload
+    return {
+        "status": payload.get("status"),
+        "recent_similar_requests": _sanitize_runtime_value(
+            payload.get("recent_similar_requests"),
+            field_name="recent_similar_requests",
+        ),
+        "recent_related_history": _sanitize_runtime_value(
+            payload.get("recent_related_history"),
+            field_name="recent_related_history",
+        ),
+        "recent_repeated_operations": _sanitize_runtime_value(
+            payload.get("recent_repeated_operations"),
+            field_name="recent_repeated_operations",
+        ),
+        "recent_orchestration_history": _sanitize_runtime_value(
+            payload.get("recent_orchestration_history"),
+            field_name="recent_orchestration_history",
+        ),
+        "reference_memory_ids": list(payload.get("reference_memory_ids", []))
+        if isinstance(payload.get("reference_memory_ids"), list)
+        else [],
+        "warnings": list(payload.get("warnings", []))
+        if isinstance(payload.get("warnings"), list)
+        else [],
+    }
+
+
+def summarize_post_execution_memory_summary_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return payload
+    return {
+        "status": payload.get("status"),
+        "recent_similar_completed_actions": _sanitize_runtime_value(
+            payload.get("recent_similar_completed_actions"),
+            field_name="recent_similar_completed_actions",
+        ),
+        "recent_target_failures": _sanitize_runtime_value(
+            payload.get("recent_target_failures"),
+            field_name="recent_target_failures",
+        ),
+        "recent_lineage": _sanitize_runtime_value(
+            payload.get("recent_lineage"),
+            field_name="recent_lineage",
+        ),
+        "recent_orchestration_or_delivery": _sanitize_runtime_value(
+            payload.get("recent_orchestration_or_delivery"),
+            field_name="recent_orchestration_or_delivery",
+        ),
+        "reference_memory_ids": list(payload.get("reference_memory_ids", []))
+        if isinstance(payload.get("reference_memory_ids"), list)
+        else [],
+        "warnings": list(payload.get("warnings", []))
+        if isinstance(payload.get("warnings"), list)
+        else [],
+    }
+
+
+def summarize_follow_up_references_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if payload is None:
+        return None
+    normalized = normalize_follow_up_references(payload)
+    return {
+        "status": normalized.get("status"),
+        "related_task_id": normalized.get("related_task_id"),
+        "undo_candidate_task_id": normalized.get("undo_candidate_task_id"),
+        "redo_candidate_task_id": normalized.get("redo_candidate_task_id"),
+        "replay_candidate_task_id": normalized.get("replay_candidate_task_id"),
+        "related_orchestration_run_id": normalized.get("related_orchestration_run_id"),
+        "related_recovery_entry": _sanitize_runtime_value(
+            normalized.get("related_recovery_entry"),
+            field_name="related_recovery_entry",
+        ),
+        "related_governance_review_ref": _sanitize_runtime_value(
+            normalized.get("related_governance_review_ref"),
+            field_name="related_governance_review_ref",
+        ),
+        "recent_similar_request_ref": _sanitize_runtime_value(
+            normalized.get("recent_similar_request_ref"),
+            field_name="recent_similar_request_ref",
+        ),
+        "history_reference": _sanitize_runtime_value(
+            normalized.get("history_reference"),
+            field_name="history_reference",
+        ),
+        "reference_memory_ids": list(normalized.get("reference_memory_ids", []))
+        if isinstance(normalized.get("reference_memory_ids"), list)
+        else [],
+        "warnings": list(normalized.get("warnings", []))
+        if isinstance(normalized.get("warnings"), list)
+        else [],
+    }
+
+
+def summarize_interaction_affordances_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if payload is None:
+        return None
+    normalized = normalize_interaction_affordances(payload)
+    items = normalized.get("items")
+    compact_items: List[Dict[str, Any]] = []
+    if isinstance(items, list):
+        for item in items[:10]:
+            if not isinstance(item, dict):
+                continue
+            compact_items.append(
+                {
+                    "affordance_type": item.get("affordance_type"),
+                    "label": item.get("label"),
+                    "target_id": item.get("target_id"),
+                    "reason": item.get("reason"),
+                    "recommended_mode": item.get("recommended_mode"),
+                    "safe_to_preview": bool(item.get("safe_to_preview")),
+                    "requires_explicit_confirmation": bool(
+                        item.get("requires_explicit_confirmation")
+                    ),
+                }
+            )
+    return {
+        "status": normalized.get("status"),
+        "items": compact_items,
+        "reference_memory_ids": list(normalized.get("reference_memory_ids", []))
+        if isinstance(normalized.get("reference_memory_ids"), list)
+        else [],
+        "warnings": list(normalized.get("warnings", []))
+        if isinstance(normalized.get("warnings"), list)
+        else [],
+    }
+
+
+def summarize_user_response_context_payload(
+    payload: Optional[Dict[str, Any]],
+    *,
+    mode: str = "detailed",
+) -> Optional[Dict[str, Any]]:
+    if payload is None:
+        return None
+    normalized = render_user_response_context(
+        payload,
+        mode=normalize_user_response_render_mode(mode),
+    )
+    next_payload = normalized.get("what_you_can_check_next")
+    next_dict = next_payload if isinstance(next_payload, dict) else {}
+    return {
+        "status": normalized.get("status"),
+        "mode": normalized.get("mode"),
+        "rendering": _sanitize_runtime_value(
+            normalized.get("rendering"),
+            field_name="user_response_rendering",
+        ),
+        "why_this_request_matters": _sanitize_runtime_value(
+            normalized.get("why_this_request_matters"),
+            field_name="why_this_request_matters",
+        ),
+        "what_to_watch": _sanitize_runtime_value(
+            normalized.get("what_to_watch"),
+            field_name="what_to_watch",
+        ),
+        "what_happened": _sanitize_runtime_value(
+            normalized.get("what_happened"),
+            field_name="what_happened",
+        ),
+        "what_you_can_check_next": {
+            "follow_up_references": summarize_follow_up_references_payload(
+                next_dict.get("follow_up_references")
+            ),
+            "reference_memory_ids": list(next_dict.get("reference_memory_ids", []))
+            if isinstance(next_dict.get("reference_memory_ids"), list)
+            else [],
+            "warnings": list(next_dict.get("warnings", []))
+            if isinstance(next_dict.get("warnings"), list)
+            else [],
+            "_meta": _sanitize_runtime_value(
+                next_dict.get("_meta"),
+                field_name="user_response_section_meta",
+            ),
+        },
+        "reference_memory_ids": list(normalized.get("reference_memory_ids", []))
+        if isinstance(normalized.get("reference_memory_ids"), list)
+        else [],
+        "warnings": list(normalized.get("warnings", []))
+        if isinstance(normalized.get("warnings"), list)
+        else [],
     }
 
 
@@ -530,6 +966,7 @@ def append_request_log(base: Path, record: Dict[str, Any]) -> None:
     log_path = _request_log_path(normalized_base)
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    safe_record_request_memory(normalized_base, record)
 
 
 def read_request_log(base: Path) -> List[Dict[str, Any]]:
@@ -550,6 +987,7 @@ def read_request_log(base: Path) -> List[Dict[str, Any]]:
         except json.JSONDecodeError:
             continue
         if isinstance(payload, dict):
+            payload["context_summary"] = read_request_log_context_summary(payload)
             records.append(payload)
     return records
 
@@ -671,6 +1109,8 @@ def build_metrics_report(base: Path) -> OperationResult:
             blocked_execution_count += 1
 
         policy = record.get("policy_summary", {})
+        if not isinstance(policy, dict):
+            policy = {}
         if policy.get("decision") == "block":
             policy_block_count += 1
 
@@ -762,6 +1202,8 @@ def build_metrics_report(base: Path) -> OperationResult:
             model_error_count += 1
 
         plan = record.get("plan_summary", {})
+        if not isinstance(plan, dict):
+            plan = {}
         max_batch_size = plan.get("max_batch_size")
         if isinstance(max_batch_size, int) and max_batch_size:
             total_batch_size += max_batch_size
@@ -867,12 +1309,69 @@ def show_task_diagnostics(base: Path, task_id: str) -> OperationResult:
         error_payload = _sanitize_agent_error_payload(request_record.get("error"))
         request_id = request_record.get("request_id")
 
+    task_detail_payload = _sanitize_task_detail_payload(task_detail) if isinstance(task_detail, dict) else task_detail
+    if isinstance(task_detail_payload, dict):
+        task_detail_payload["context"] = read_task_detail_context_summary(task_detail_payload)
+    task_runtime_payload = (
+        _sanitize_task_runtime_payload(runtime_record.to_dict())
+        if runtime_record is not None
+        else None
+    )
+    if isinstance(task_runtime_payload, dict):
+        task_runtime_payload["context"] = read_task_runtime_context_summary(task_runtime_payload)
+
     execution_summary = _build_task_execution_summary(
         task_id=normalized_task_id,
         task_detail=task_detail if isinstance(task_detail, dict) else None,
         runtime_record=runtime_record,
         journal_entries=journal_entries,
         request_record=request_record,
+    )
+    effective_context = (
+        read_task_detail_context_summary(task_detail_payload)
+        if isinstance(task_detail_payload, dict)
+        else (
+            read_task_runtime_context_summary(task_runtime_payload)
+            if isinstance(task_runtime_payload, dict)
+            else {}
+        )
+    )
+    related_memory = build_compact_memory_view(
+        normalized_base,
+        memory_id=f"task-{normalized_task_id}",
+        request_id=str(request_id or ""),
+        task_id=normalized_task_id,
+    )
+    post_execution_memory_summary = build_post_execution_memory_summary(
+        effective_context,
+        related_memory=related_memory,
+        execution_summary=execution_summary,
+        task_id=normalized_task_id,
+    )
+    follow_up_references = build_follow_up_references(
+        effective_context,
+        post_execution_memory_summary=post_execution_memory_summary,
+        related_memory=related_memory,
+        task_detail=task_detail_payload,
+        task_id=normalized_task_id,
+    )
+    interaction_affordances = build_interaction_affordances(
+        effective_context,
+        pre_execution_context=effective_context.get("pre_execution_context"),
+        post_execution_memory_summary=post_execution_memory_summary,
+        follow_up_references=follow_up_references,
+        policy_signals=effective_context.get("policy_signals"),
+        task_detail=task_detail_payload,
+        task_id=normalized_task_id,
+    )
+    user_response_context = build_user_response_context(
+        effective_context,
+        related_memory=related_memory,
+        pre_execution_context=effective_context.get("pre_execution_context"),
+        post_execution_memory_summary=post_execution_memory_summary,
+        follow_up_references=follow_up_references,
+        planner_hints=effective_context.get("planner_hints"),
+        policy_signals=effective_context.get("policy_signals"),
     )
 
     return OperationResult(
@@ -886,7 +1385,7 @@ def show_task_diagnostics(base: Path, task_id: str) -> OperationResult:
                 "diagnostics": {
                     "request_id": request_id,
                     "task_id": normalized_task_id,
-                    "task": _sanitize_task_detail_payload(task_detail) if isinstance(task_detail, dict) else task_detail,
+                    "task": task_detail_payload,
                     "runtime_explanation": {
                     "understanding_model": (
                         understanding.get("selected_model_name")
@@ -906,14 +1405,32 @@ def show_task_diagnostics(base: Path, task_id: str) -> OperationResult:
                 "plan_summary": plan_summary,
                 "policy_summary": policy_summary,
                 "execution_summary": execution_summary,
+                "memory": sanitize_memory_lineage_payload(
+                    build_memory_lineage(
+                        normalized_base,
+                        memory_id=f"task-{normalized_task_id}",
+                        request_id=str(request_id or ""),
+                        task_id=normalized_task_id,
+                    )
+                ),
+                "related_memory": related_memory,
+                "post_execution_memory_summary": summarize_post_execution_memory_summary_payload(
+                    post_execution_memory_summary
+                ),
+                "follow_up_references": summarize_follow_up_references_payload(
+                    follow_up_references
+                ),
+                "interaction_affordances": summarize_interaction_affordances_payload(
+                    interaction_affordances
+                ),
+                "user_response_context": summarize_user_response_context_payload(
+                    user_response_context,
+                    mode="diagnostics",
+                ),
                 "timeline": timeline,
                 "debug_snapshot": debug_snapshot,
                 "error": error_payload,
-                "task_runtime": (
-                    _sanitize_task_runtime_payload(runtime_record.to_dict())
-                    if runtime_record is not None
-                    else None
-                ),
+                "task_runtime": task_runtime_payload,
             }
         },
     )
