@@ -9,10 +9,14 @@ from folder_core.operations import OperationResult, RUNTIME_DIR_NAME, resolve_ba
 
 from .context_layer import (
     as_context_summary,
+    build_command_templates,
     build_executor_context_contract,
     build_follow_up_references,
     build_interaction_affordances,
     build_post_execution_memory_summary,
+    build_shell_primary_result,
+    build_session_continuity,
+    build_shell_handoff_contract,
     build_user_response_context,
     governance_approval_required,
     read_orchestration_run_collaboration,
@@ -24,9 +28,12 @@ from .memory_layer import safe_record_orchestration_memory
 from .observability import (
     build_compact_memory_view,
     summarize_execution_payload,
+    summarize_command_templates_payload,
     summarize_follow_up_references_payload,
     summarize_interaction_affordances_payload,
     summarize_post_execution_memory_summary_payload,
+    summarize_session_continuity_payload,
+    summarize_shell_handoff_contract_payload,
     summarize_user_response_context_payload,
 )
 from .policy import build_orchestration_governance
@@ -932,6 +939,40 @@ def show_orchestration_run(base: Path, run_id: str) -> OperationResult:
         task_id=task_list[0] if task_list else "",
         run_id=run_id,
     )
+    command_templates = build_command_templates(
+        read_orchestration_run_context_summary(run),
+        interaction_affordances=interaction_affordances,
+        follow_up_references=follow_up_references,
+        pre_execution_context=read_orchestration_run_context_summary(run).get("pre_execution_context"),
+        post_execution_memory_summary=post_execution_memory_summary,
+        policy_signals=read_orchestration_run_context_summary(run).get("policy_signals"),
+        governance=read_orchestration_run_governance(run),
+        recovery={
+            "available_actions": _orchestration_interaction_actions(run),
+            "restore_available": str((run.get("compensation", {}) if isinstance(run.get("compensation"), dict) else {}).get("state", "")) == "available",
+            "run_id": run_id,
+        },
+        orchestration_run=run,
+        task_id=task_list[0] if task_list else "",
+        run_id=run_id,
+    )
+    session_continuity = build_session_continuity(
+        read_orchestration_run_context_summary(run),
+        follow_up_references=follow_up_references,
+        command_templates=command_templates,
+        pre_execution_context=read_orchestration_run_context_summary(run).get("pre_execution_context"),
+        post_execution_memory_summary=post_execution_memory_summary,
+        policy_signals=read_orchestration_run_context_summary(run).get("policy_signals"),
+        governance=read_orchestration_run_governance(run),
+        recovery={
+            "available_actions": _orchestration_interaction_actions(run),
+            "restore_available": str((run.get("compensation", {}) if isinstance(run.get("compensation"), dict) else {}).get("state", "")) == "available",
+            "run_id": run_id,
+        },
+        orchestration_run=run,
+        task_id=task_list[0] if task_list else "",
+        run_id=run_id,
+    )
     user_response_context = build_user_response_context(
         read_orchestration_run_context_summary(run),
         related_memory=related_memory,
@@ -940,6 +981,23 @@ def show_orchestration_run(base: Path, run_id: str) -> OperationResult:
         follow_up_references=follow_up_references,
         planner_hints=read_orchestration_run_context_summary(run).get("planner_hints"),
         policy_signals=read_orchestration_run_context_summary(run).get("policy_signals"),
+    )
+    shell_handoff_contract = build_shell_handoff_contract(
+        primary_result=build_shell_primary_result(
+            {
+                "status": run.get("status"),
+                "message": run.get("message"),
+                "outcome": run.get("outcome"),
+                "run_id": run_id,
+            },
+            context_summary=read_orchestration_run_context_summary(run),
+            task_id=task_list[0] if task_list else "",
+            run_id=run_id,
+        ),
+        user_response_context=user_response_context,
+        interaction_affordances=interaction_affordances,
+        command_templates=command_templates,
+        session_continuity=session_continuity,
     )
     return OperationResult(
         action="show",
@@ -959,9 +1017,18 @@ def show_orchestration_run(base: Path, run_id: str) -> OperationResult:
             "interaction_affordances": summarize_interaction_affordances_payload(
                 interaction_affordances
             ),
+            "command_templates": summarize_command_templates_payload(
+                command_templates
+            ),
+            "session_continuity": summarize_session_continuity_payload(
+                session_continuity
+            ),
             "user_response_context": summarize_user_response_context_payload(
                 user_response_context,
                 mode="detailed",
+            ),
+            "shell_handoff_contract": summarize_shell_handoff_contract_payload(
+                shell_handoff_contract
             ),
         },
     )
@@ -1096,6 +1163,44 @@ def build_orchestration_report(base: Path) -> OperationResult:
                 run_id=run_id,
             )
         )
+        run_payload["command_templates"] = summarize_command_templates_payload(
+            build_command_templates(
+                read_orchestration_run_context_summary(run_payload),
+                interaction_affordances=run_payload["interaction_affordances"],
+                follow_up_references=run_payload["follow_up_references"],
+                pre_execution_context=read_orchestration_run_context_summary(run_payload).get("pre_execution_context"),
+                post_execution_memory_summary=run_payload["post_execution_memory_summary"],
+                policy_signals=read_orchestration_run_context_summary(run_payload).get("policy_signals"),
+                governance=read_orchestration_run_governance(run_payload),
+                recovery={
+                    "available_actions": _orchestration_interaction_actions(run_payload),
+                    "restore_available": str((run_payload.get("compensation", {}) if isinstance(run_payload.get("compensation"), dict) else {}).get("state", "")) == "available",
+                    "run_id": run_id,
+                },
+                orchestration_run=run_payload,
+                task_id=task_list[0] if task_list else "",
+                run_id=run_id,
+            )
+        )
+        run_payload["session_continuity"] = summarize_session_continuity_payload(
+            build_session_continuity(
+                read_orchestration_run_context_summary(run_payload),
+                follow_up_references=run_payload["follow_up_references"],
+                command_templates=run_payload["command_templates"],
+                pre_execution_context=read_orchestration_run_context_summary(run_payload).get("pre_execution_context"),
+                post_execution_memory_summary=run_payload["post_execution_memory_summary"],
+                policy_signals=read_orchestration_run_context_summary(run_payload).get("policy_signals"),
+                governance=read_orchestration_run_governance(run_payload),
+                recovery={
+                    "available_actions": _orchestration_interaction_actions(run_payload),
+                    "restore_available": str((run_payload.get("compensation", {}) if isinstance(run_payload.get("compensation"), dict) else {}).get("state", "")) == "available",
+                    "run_id": run_id,
+                },
+                orchestration_run=run_payload,
+                task_id=task_list[0] if task_list else "",
+                run_id=run_id,
+            )
+        )
         run_payload["user_response_context"] = summarize_user_response_context_payload(
             build_user_response_context(
                 read_orchestration_run_context_summary(run_payload),
@@ -1107,6 +1212,25 @@ def build_orchestration_report(base: Path) -> OperationResult:
                 policy_signals=read_orchestration_run_context_summary(run_payload).get("policy_signals"),
             ),
             mode="handoff",
+        )
+        run_payload["shell_handoff_contract"] = summarize_shell_handoff_contract_payload(
+            build_shell_handoff_contract(
+                primary_result=build_shell_primary_result(
+                    {
+                        "status": run_payload.get("status"),
+                        "message": run_payload.get("message"),
+                        "outcome": run_payload.get("outcome"),
+                        "run_id": run_id,
+                    },
+                    context_summary=read_orchestration_run_context_summary(run_payload),
+                    task_id=task_list[0] if task_list else "",
+                    run_id=run_id,
+                ),
+                user_response_context=run_payload["user_response_context"],
+                interaction_affordances=run_payload["interaction_affordances"],
+                command_templates=run_payload["command_templates"],
+                session_continuity=run_payload["session_continuity"],
+            )
         )
         report_runs.append(run_payload)
     return OperationResult(

@@ -14,6 +14,7 @@ from .executor import (
 from .context_layer import (
     AgentRuntimeContext,
     as_context_summary,
+    build_command_templates,
     build_interaction_affordances,
     build_executor_context_contract,
     build_follow_up_references,
@@ -21,6 +22,9 @@ from .context_layer import (
     build_planner_context_contract,
     build_policy_context_contract,
     build_runtime_context,
+    build_shell_primary_result,
+    build_session_continuity,
+    build_shell_handoff_contract,
     build_user_response_context,
     normalize_context_summary,
 )
@@ -38,12 +42,15 @@ from .observability import (
     build_debug_snapshot,
     generate_request_id,
     sanitize_structured_request_payload,
+    summarize_command_templates_payload,
     summarize_execution_payload,
     summarize_follow_up_references_payload,
     summarize_interaction_affordances_payload,
     summarize_plan_payload,
     summarize_post_execution_memory_summary_payload,
     summarize_policy_payload,
+    summarize_session_continuity_payload,
+    summarize_shell_handoff_contract_payload,
     summarize_user_response_context_payload,
 )
 from .orchestration_runtime import register_orchestration_run
@@ -127,6 +134,9 @@ class FolderAgentRunner:
         post_execution_memory_summary: Optional[Dict[str, object]] = None,
         follow_up_references: Optional[Dict[str, object]] = None,
         interaction_affordances: Optional[Dict[str, object]] = None,
+        command_templates: Optional[Dict[str, object]] = None,
+        session_continuity: Optional[Dict[str, object]] = None,
+        shell_handoff_contract: Optional[Dict[str, object]] = None,
         user_response_context: Optional[Dict[str, object]] = None,
     ) -> Dict[str, object]:
         if context is None:
@@ -142,6 +152,18 @@ class FolderAgentRunner:
             if interaction_affordances is not None:
                 enriched["interaction_affordances"] = summarize_interaction_affordances_payload(
                     interaction_affordances
+                )
+            if command_templates is not None:
+                enriched["command_templates"] = summarize_command_templates_payload(
+                    command_templates
+                )
+            if session_continuity is not None:
+                enriched["session_continuity"] = summarize_session_continuity_payload(
+                    session_continuity
+                )
+            if shell_handoff_contract is not None:
+                enriched["shell_handoff_contract"] = summarize_shell_handoff_contract_payload(
+                    shell_handoff_contract
                 )
             if user_response_context is not None:
                 enriched["user_response_context"] = summarize_user_response_context_payload(
@@ -166,6 +188,18 @@ class FolderAgentRunner:
         if interaction_affordances is not None:
             enriched["interaction_affordances"] = summarize_interaction_affordances_payload(
                 interaction_affordances
+            )
+        if command_templates is not None:
+            enriched["command_templates"] = summarize_command_templates_payload(
+                command_templates
+            )
+        if session_continuity is not None:
+            enriched["session_continuity"] = summarize_session_continuity_payload(
+                session_continuity
+            )
+        if shell_handoff_contract is not None:
+            enriched["shell_handoff_contract"] = summarize_shell_handoff_contract_payload(
+                shell_handoff_contract
             )
         if user_response_context is not None:
             enriched["user_response_context"] = summarize_user_response_context_payload(
@@ -194,6 +228,9 @@ class FolderAgentRunner:
         post_execution_memory_summary: Optional[Dict[str, object]] = None,
         follow_up_references: Optional[Dict[str, object]] = None,
         interaction_affordances: Optional[Dict[str, object]] = None,
+        command_templates: Optional[Dict[str, object]] = None,
+        session_continuity: Optional[Dict[str, object]] = None,
+        shell_handoff_contract: Optional[Dict[str, object]] = None,
         user_response_context: Optional[Dict[str, object]] = None,
     ) -> Dict[str, object]:
         enriched_debug_snapshot = FolderAgentRunner._debug_snapshot_with_context(
@@ -202,6 +239,9 @@ class FolderAgentRunner:
             post_execution_memory_summary=post_execution_memory_summary,
             follow_up_references=follow_up_references,
             interaction_affordances=interaction_affordances,
+            command_templates=command_templates,
+            session_continuity=session_continuity,
+            shell_handoff_contract=shell_handoff_contract,
             user_response_context=user_response_context,
         )
         payload: Dict[str, object] = {
@@ -225,6 +265,18 @@ class FolderAgentRunner:
         if interaction_affordances is not None:
             payload["interaction_affordances"] = summarize_interaction_affordances_payload(
                 interaction_affordances
+            )
+        if command_templates is not None:
+            payload["command_templates"] = summarize_command_templates_payload(
+                command_templates
+            )
+        if session_continuity is not None:
+            payload["session_continuity"] = summarize_session_continuity_payload(
+                session_continuity
+            )
+        if shell_handoff_contract is not None:
+            payload["shell_handoff_contract"] = summarize_shell_handoff_contract_payload(
+                shell_handoff_contract
             )
         if debug_understanding and understanding is not None:
             payload["understanding"] = understanding
@@ -251,6 +303,9 @@ class FolderAgentRunner:
         post_execution_memory_summary: Optional[Dict[str, object]] = None,
         follow_up_references: Optional[Dict[str, object]] = None,
         interaction_affordances: Optional[Dict[str, object]] = None,
+        command_templates: Optional[Dict[str, object]] = None,
+        session_continuity: Optional[Dict[str, object]] = None,
+        shell_handoff_contract: Optional[Dict[str, object]] = None,
         user_response_context: Optional[Dict[str, object]] = None,
     ) -> Dict[str, object]:
         plan_payload = _safe_asdict(plan)
@@ -262,6 +317,9 @@ class FolderAgentRunner:
             post_execution_memory_summary=post_execution_memory_summary,
             follow_up_references=follow_up_references,
             interaction_affordances=interaction_affordances,
+            command_templates=command_templates,
+            session_continuity=session_continuity,
+            shell_handoff_contract=shell_handoff_contract,
             user_response_context=user_response_context,
         )
         return {
@@ -542,6 +600,125 @@ class FolderAgentRunner:
             governance=governance_payload,
             task_id=task_id,
             run_id=orchestration_run_id,
+        )
+
+    @staticmethod
+    def _build_command_templates(
+        *,
+        context: Optional[AgentRuntimeContext],
+        follow_up_references: Optional[Dict[str, object]],
+        interaction_affordances: Optional[Dict[str, object]],
+        post_execution_memory_summary: Optional[Dict[str, object]],
+        orchestration_run_id: str = "",
+        execution: Optional[Dict[str, object]] = None,
+        policy: Optional[object] = None,
+    ) -> Dict[str, object]:
+        if context is None:
+            return {}
+        context_summary = as_context_summary(context)
+        execution_summary = summarize_execution_payload(execution or {}) or {}
+        task_ids = execution_summary.get("task_ids")
+        task_id = (
+            str(task_ids[0]).strip()
+            if isinstance(task_ids, list) and task_ids and isinstance(task_ids[0], str)
+            else ""
+        )
+        policy_payload = _safe_asdict(policy) or {}
+        confirmation_payload = policy_payload.get("confirmation", {}) if isinstance(policy_payload, dict) else {}
+        confirmation = confirmation_payload if isinstance(confirmation_payload, dict) else {}
+        policy_status = str((execution or {}).get("status", ""))
+        approval_state = "not_required"
+        if bool(confirmation.get("blocked")):
+            approval_state = "policy_blocked"
+        elif str(confirmation.get("decision", "")) == "confirmable" and policy_status == "blocked":
+            approval_state = "awaiting_confirmation"
+        elif bool(confirmation.get("required")):
+            approval_state = "approved_execution"
+        governance_payload = {
+            "approval_required": bool(confirmation.get("required")),
+            "approval_state": approval_state,
+            "protected_constraints_hit": bool(policy_payload.get("protected_path_hits"))
+            if isinstance(policy_payload, dict)
+            else False,
+        }
+        return build_command_templates(
+            context_summary,
+            interaction_affordances=interaction_affordances,
+            follow_up_references=follow_up_references,
+            pre_execution_context=context_summary.get("pre_execution_context"),
+            post_execution_memory_summary=post_execution_memory_summary,
+            policy_signals=context_summary.get("policy_signals"),
+            governance=governance_payload,
+            task_id=task_id,
+            run_id=orchestration_run_id,
+        )
+
+    @staticmethod
+    def _build_session_continuity(
+        *,
+        context: Optional[AgentRuntimeContext],
+        follow_up_references: Optional[Dict[str, object]],
+        command_templates: Optional[Dict[str, object]],
+        post_execution_memory_summary: Optional[Dict[str, object]],
+        orchestration_run_id: str = "",
+        execution: Optional[Dict[str, object]] = None,
+        policy: Optional[object] = None,
+    ) -> Dict[str, object]:
+        if context is None:
+            return {}
+        context_summary = as_context_summary(context)
+        execution_summary = summarize_execution_payload(execution or {}) or {}
+        task_ids = execution_summary.get("task_ids")
+        task_id = (
+            str(task_ids[0]).strip()
+            if isinstance(task_ids, list) and task_ids and isinstance(task_ids[0], str)
+            else ""
+        )
+        policy_payload = _safe_asdict(policy) or {}
+        confirmation_payload = policy_payload.get("confirmation", {}) if isinstance(policy_payload, dict) else {}
+        confirmation = confirmation_payload if isinstance(confirmation_payload, dict) else {}
+        policy_status = str((execution or {}).get("status", ""))
+        approval_state = "not_required"
+        if bool(confirmation.get("blocked")):
+            approval_state = "policy_blocked"
+        elif str(confirmation.get("decision", "")) == "confirmable" and policy_status == "blocked":
+            approval_state = "awaiting_confirmation"
+        elif bool(confirmation.get("required")):
+            approval_state = "approved_execution"
+        governance_payload = {
+            "approval_required": bool(confirmation.get("required")),
+            "approval_state": approval_state,
+            "protected_constraints_hit": bool(policy_payload.get("protected_path_hits"))
+            if isinstance(policy_payload, dict)
+            else False,
+        }
+        return build_session_continuity(
+            context_summary,
+            follow_up_references=follow_up_references,
+            command_templates=command_templates,
+            pre_execution_context=context_summary.get("pre_execution_context"),
+            post_execution_memory_summary=post_execution_memory_summary,
+            policy_signals=context_summary.get("policy_signals"),
+            governance=governance_payload,
+            task_id=task_id,
+            run_id=orchestration_run_id,
+        )
+
+    @staticmethod
+    def _build_shell_handoff_contract(
+        *,
+        primary_result: Optional[Dict[str, object]],
+        user_response_context: Optional[Dict[str, object]],
+        interaction_affordances: Optional[Dict[str, object]],
+        command_templates: Optional[Dict[str, object]],
+        session_continuity: Optional[Dict[str, object]],
+    ) -> Dict[str, object]:
+        return build_shell_handoff_contract(
+            primary_result=primary_result,
+            user_response_context=user_response_context,
+            interaction_affordances=interaction_affordances,
+            command_templates=command_templates,
+            session_continuity=session_continuity,
         )
 
     @staticmethod
@@ -1232,6 +1409,24 @@ class FolderAgentRunner:
             orchestration_run_id=orchestration_run_id,
             policy=policy,
         )
+        command_templates = self._build_command_templates(
+            context=runtime_context,
+            follow_up_references=follow_up_references,
+            interaction_affordances=interaction_affordances,
+            post_execution_memory_summary=post_execution_memory_summary,
+            orchestration_run_id=orchestration_run_id,
+            execution=execution,
+            policy=policy,
+        )
+        session_continuity = self._build_session_continuity(
+            context=runtime_context,
+            follow_up_references=follow_up_references,
+            command_templates=command_templates,
+            post_execution_memory_summary=post_execution_memory_summary,
+            orchestration_run_id=orchestration_run_id,
+            execution=execution,
+            policy=policy,
+        )
         user_response_context = self._build_user_response_context(
             agent_input=agent_input,
             context=runtime_context,
@@ -1239,6 +1434,17 @@ class FolderAgentRunner:
             post_execution_memory_summary=post_execution_memory_summary,
             follow_up_references=follow_up_references,
             orchestration_run_id=orchestration_run_id,
+        )
+        shell_handoff_contract = self._build_shell_handoff_contract(
+            primary_result=build_shell_primary_result(
+                execution,
+                context_summary=runtime_context.to_dict(),
+                run_id=orchestration_run_id,
+            ),
+            user_response_context=user_response_context,
+            interaction_affordances=interaction_affordances,
+            command_templates=command_templates,
+            session_continuity=session_continuity,
         )
         execution["post_execution_memory_summary"] = summarize_post_execution_memory_summary_payload(
             post_execution_memory_summary
@@ -1248,6 +1454,15 @@ class FolderAgentRunner:
         )
         execution["interaction_affordances"] = summarize_interaction_affordances_payload(
             interaction_affordances
+        )
+        execution["command_templates"] = summarize_command_templates_payload(
+            command_templates
+        )
+        execution["session_continuity"] = summarize_session_continuity_payload(
+            session_continuity
+        )
+        execution["shell_handoff_contract"] = summarize_shell_handoff_contract_payload(
+            shell_handoff_contract
         )
         execution_result = execution.get("result")
         if isinstance(execution_result, dict):
@@ -1259,6 +1474,15 @@ class FolderAgentRunner:
             )
             execution_result["interaction_affordances"] = summarize_interaction_affordances_payload(
                 interaction_affordances
+            )
+            execution_result["command_templates"] = summarize_command_templates_payload(
+                command_templates
+            )
+            execution_result["session_continuity"] = summarize_session_continuity_payload(
+                session_continuity
+            )
+            execution_result["shell_handoff_contract"] = summarize_shell_handoff_contract_payload(
+                shell_handoff_contract
             )
         self._record_template_run(
             agent_input=agent_input,
@@ -1294,6 +1518,13 @@ class FolderAgentRunner:
                 if isinstance(interaction_affordances.get("items"), list)
                 else 0
             ),
+            command_template_count=(
+                len(command_templates.get("items", []))
+                if isinstance(command_templates.get("items"), list)
+                else 0
+            ),
+            session_continuity_status=str(session_continuity.get("status", "empty")),
+            shell_handoff_status=str(shell_handoff_contract.get("status", "empty")),
             user_response_mode="concise",
         )
         trace.add(
@@ -1320,6 +1551,9 @@ class FolderAgentRunner:
             post_execution_memory_summary=post_execution_memory_summary,
             follow_up_references=follow_up_references,
             interaction_affordances=interaction_affordances,
+            command_templates=command_templates,
+            session_continuity=session_continuity,
+            shell_handoff_contract=shell_handoff_contract,
             user_response_context=user_response_context,
         )
         return payload

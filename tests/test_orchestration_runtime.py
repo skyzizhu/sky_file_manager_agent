@@ -92,15 +92,23 @@ class OrchestrationRuntimeTests(unittest.TestCase):
             self.assertIn("post_execution_memory_summary", detail.metadata)
             self.assertIn("follow_up_references", detail.metadata)
             self.assertIn("interaction_affordances", detail.metadata)
+            self.assertIn("command_templates", detail.metadata)
+            self.assertIn("session_continuity", detail.metadata)
+            self.assertIn("shell_handoff_contract", detail.metadata)
             self.assertIn("user_response_context", detail.metadata)
+            self.assertIn("primary_result", detail.metadata["shell_handoff_contract"])
             self.assertIn(
                 detail.metadata["post_execution_memory_summary"]["status"],
                 {"empty", "ready"},
             )
             self.assertIn(detail.metadata["follow_up_references"]["status"], {"empty", "ready"})
             self.assertIn(detail.metadata["interaction_affordances"]["status"], {"empty", "ready"})
+            self.assertIn(detail.metadata["command_templates"]["status"], {"empty", "ready"})
+            self.assertIn(detail.metadata["session_continuity"]["status"], {"empty", "ready"})
+            self.assertIn(detail.metadata["shell_handoff_contract"]["status"], {"empty", "ready"})
             self.assertIn(detail.metadata["user_response_context"]["status"], {"empty", "ready"})
             self.assertEqual(detail.metadata["user_response_context"]["mode"], "detailed")
+            self.assertEqual(detail.metadata["shell_handoff_contract"]["mode"], "handoff")
 
     def test_orchestration_run_supports_retry_after_external_delivery_failure(self) -> None:
         runner = FolderAgentRunner()
@@ -154,6 +162,12 @@ class OrchestrationRuntimeTests(unittest.TestCase):
             }
             self.assertIn("retry_candidate", pre_retry_affordance_types)
             self.assertIn("compensate_candidate", pre_retry_affordance_types)
+            pre_retry_template_types = {
+                item["template_type"]
+                for item in pre_retry_detail.metadata["command_templates"]["items"]
+            }
+            self.assertIn("retry_orchestration", pre_retry_template_types)
+            self.assertIn("compensate_orchestration", pre_retry_template_types)
 
             self.assertTrue(
                 register_external_connector(
@@ -186,17 +200,27 @@ class OrchestrationRuntimeTests(unittest.TestCase):
             self.assertIn("post_execution_memory_summary", report_run)
             self.assertIn("follow_up_references", report_run)
             self.assertIn("interaction_affordances", report_run)
+            self.assertIn("command_templates", report_run)
+            self.assertIn("session_continuity", report_run)
+            self.assertIn("shell_handoff_contract", report_run)
             self.assertIn("user_response_context", report_run)
+            self.assertIn("primary_result", report_run["shell_handoff_contract"])
             self.assertIn(
                 report_run["post_execution_memory_summary"]["status"],
                 {"empty", "ready"},
             )
             self.assertIn(report_run["follow_up_references"]["status"], {"empty", "ready"})
             self.assertIn(report_run["interaction_affordances"]["status"], {"empty", "ready"})
+            self.assertIn(report_run["command_templates"]["status"], {"empty", "ready"})
+            self.assertIn(report_run["session_continuity"]["status"], {"empty", "ready"})
+            self.assertIn(report_run["shell_handoff_contract"]["status"], {"empty", "ready"})
             self.assertIn(report_run["user_response_context"]["status"], {"empty", "ready"})
             self.assertEqual(report_run["user_response_context"]["mode"], "handoff")
+            self.assertEqual(report_run["shell_handoff_contract"]["mode"], "handoff")
             affordance_types = {item["affordance_type"] for item in report_run["interaction_affordances"]["items"]}
             self.assertIn("show_task_detail", affordance_types)
+            template_types = {item["template_type"] for item in report_run["command_templates"]["items"]}
+            self.assertIn("show_task_detail", template_types)
             memory_record = get_memory_record(base, f"orchestration-{run['run_id']}")
             self.assertIsNotNone(memory_record)
             assert memory_record is not None
@@ -226,6 +250,9 @@ class OrchestrationRuntimeTests(unittest.TestCase):
             self.assertEqual(detail.metadata["post_execution_memory_summary"]["status"], "empty")
             self.assertEqual(detail.metadata["follow_up_references"]["status"], "empty")
             self.assertIn(detail.metadata["interaction_affordances"]["status"], {"empty", "ready"})
+            self.assertIn(detail.metadata["command_templates"]["status"], {"empty", "ready"})
+            self.assertIn(detail.metadata["session_continuity"]["status"], {"empty", "ready"})
+            self.assertIn(detail.metadata["shell_handoff_contract"]["status"], {"empty", "ready"})
             self.assertEqual(detail.metadata["user_response_context"]["status"], "empty")
             self.assertEqual(detail.metadata["user_response_context"]["mode"], "detailed")
 

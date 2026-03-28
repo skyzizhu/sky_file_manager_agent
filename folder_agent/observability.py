@@ -20,13 +20,21 @@ from folder_core.operations import (
 from .errors import AgentError
 from .governance import GovernanceConfig, load_governance_config
 from .context_layer import (
+    build_command_templates,
     build_interaction_affordances,
     build_follow_up_references,
     build_post_execution_memory_summary,
+    build_shell_primary_result,
+    build_session_continuity,
+    build_shell_handoff_contract,
     build_user_response_context,
+    normalize_command_templates,
     normalize_interaction_affordances,
     normalize_user_response_render_mode,
     normalize_follow_up_references,
+    normalize_session_continuity,
+    normalize_shell_handoff_contract,
+    normalize_shell_primary_result,
     normalize_user_response_context,
     render_user_response_context,
     read_request_log_context_summary,
@@ -785,6 +793,86 @@ def summarize_interaction_affordances_payload(payload: Optional[Dict[str, Any]])
     }
 
 
+def summarize_command_templates_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if payload is None:
+        return None
+    normalized = normalize_command_templates(payload)
+    items = normalized.get("items")
+    compact_items: List[Dict[str, Any]] = []
+    if isinstance(items, list):
+        for item in items[:10]:
+            if not isinstance(item, dict):
+                continue
+            compact_items.append(
+                {
+                    "template_type": item.get("template_type"),
+                    "label": item.get("label"),
+                    "command_text": item.get("command_text"),
+                    "natural_language_form": item.get("natural_language_form"),
+                    "target_id": item.get("target_id"),
+                    "requires_confirmation": bool(item.get("requires_confirmation")),
+                    "safe_preview_first": bool(item.get("safe_preview_first")),
+                    "reason": item.get("reason"),
+                }
+            )
+    return {
+        "status": normalized.get("status"),
+        "items": compact_items,
+        "warnings": list(normalized.get("warnings", []))
+        if isinstance(normalized.get("warnings"), list)
+        else [],
+    }
+
+
+def summarize_session_continuity_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if payload is None:
+        return None
+    normalized = normalize_session_continuity(payload)
+    carry_templates = normalized.get("carry_forward_command_templates")
+    carry_templates_dict = carry_templates if isinstance(carry_templates, dict) else {}
+    compact_templates: List[Dict[str, Any]] = []
+    if isinstance(carry_templates_dict.get("items"), list):
+        for item in carry_templates_dict.get("items", [])[:6]:
+            if not isinstance(item, dict):
+                continue
+            compact_templates.append(
+                {
+                    "template_type": item.get("template_type"),
+                    "label": item.get("label"),
+                    "command_text": item.get("command_text"),
+                    "target_id": item.get("target_id"),
+                    "reason": item.get("reason"),
+                }
+            )
+    return {
+        "status": normalized.get("status"),
+        "focus": _sanitize_runtime_value(normalized.get("focus"), field_name="session_continuity_focus"),
+        "carry_forward_references": _sanitize_runtime_value(
+            normalized.get("carry_forward_references"),
+            field_name="session_continuity_references",
+        ),
+        "carry_forward_command_templates": {
+            "status": carry_templates_dict.get("status"),
+            "count": carry_templates_dict.get("count"),
+            "items": compact_templates,
+        },
+        "active_handoff": _sanitize_runtime_value(
+            normalized.get("active_handoff"),
+            field_name="session_continuity_handoff",
+        ),
+        "recent_focus": _sanitize_runtime_value(
+            normalized.get("recent_focus"),
+            field_name="session_continuity_recent_focus",
+        ),
+        "reference_memory_ids": list(normalized.get("reference_memory_ids", []))
+        if isinstance(normalized.get("reference_memory_ids"), list)
+        else [],
+        "warnings": list(normalized.get("warnings", []))
+        if isinstance(normalized.get("warnings"), list)
+        else [],
+    }
+
+
 def summarize_user_response_context_payload(
     payload: Optional[Dict[str, Any]],
     *,
@@ -835,6 +923,58 @@ def summarize_user_response_context_payload(
         "reference_memory_ids": list(normalized.get("reference_memory_ids", []))
         if isinstance(normalized.get("reference_memory_ids"), list)
         else [],
+        "warnings": list(normalized.get("warnings", []))
+        if isinstance(normalized.get("warnings"), list)
+        else [],
+    }
+
+
+def summarize_shell_primary_result_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if payload is None:
+        return None
+    normalized = normalize_shell_primary_result(payload)
+    return {
+        "status": normalized.get("status"),
+        "outcome": normalized.get("outcome"),
+        "message": _sanitize_runtime_value(
+            normalized.get("message"),
+            field_name="shell_primary_result_message",
+        ),
+        "action": normalized.get("action"),
+        "resource_type": normalized.get("resource_type"),
+        "target": normalized.get("target"),
+        "task_id": normalized.get("task_id"),
+        "run_id": normalized.get("run_id"),
+    }
+
+
+def summarize_shell_handoff_contract_payload(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if payload is None:
+        return None
+    normalized = normalize_shell_handoff_contract(payload)
+    return {
+        "status": normalized.get("status"),
+        "contract_version": normalized.get("contract_version"),
+        "mode": normalized.get("mode"),
+        "required_fields": list(normalized.get("required_fields", []))
+        if isinstance(normalized.get("required_fields"), list)
+        else [],
+        "primary_result": summarize_shell_primary_result_payload(
+            normalized.get("primary_result")
+        ),
+        "user_response_context": summarize_user_response_context_payload(
+            normalized.get("user_response_context"),
+            mode="handoff",
+        ),
+        "interaction_affordances": summarize_interaction_affordances_payload(
+            normalized.get("interaction_affordances")
+        ),
+        "command_templates": summarize_command_templates_payload(
+            normalized.get("command_templates")
+        ),
+        "session_continuity": summarize_session_continuity_payload(
+            normalized.get("session_continuity")
+        ),
         "warnings": list(normalized.get("warnings", []))
         if isinstance(normalized.get("warnings"), list)
         else [],
@@ -1364,6 +1504,26 @@ def show_task_diagnostics(base: Path, task_id: str) -> OperationResult:
         task_detail=task_detail_payload,
         task_id=normalized_task_id,
     )
+    command_templates = build_command_templates(
+        effective_context,
+        interaction_affordances=interaction_affordances,
+        follow_up_references=follow_up_references,
+        pre_execution_context=effective_context.get("pre_execution_context"),
+        post_execution_memory_summary=post_execution_memory_summary,
+        policy_signals=effective_context.get("policy_signals"),
+        task_detail=task_detail_payload,
+        task_id=normalized_task_id,
+    )
+    session_continuity = build_session_continuity(
+        effective_context,
+        follow_up_references=follow_up_references,
+        command_templates=command_templates,
+        pre_execution_context=effective_context.get("pre_execution_context"),
+        post_execution_memory_summary=post_execution_memory_summary,
+        policy_signals=effective_context.get("policy_signals"),
+        task_detail=task_detail_payload,
+        task_id=normalized_task_id,
+    )
     user_response_context = build_user_response_context(
         effective_context,
         related_memory=related_memory,
@@ -1372,6 +1532,17 @@ def show_task_diagnostics(base: Path, task_id: str) -> OperationResult:
         follow_up_references=follow_up_references,
         planner_hints=effective_context.get("planner_hints"),
         policy_signals=effective_context.get("policy_signals"),
+    )
+    shell_handoff_contract = build_shell_handoff_contract(
+        primary_result=build_shell_primary_result(
+            execution_summary,
+            context_summary=effective_context,
+            task_id=normalized_task_id,
+        ),
+        user_response_context=user_response_context,
+        interaction_affordances=interaction_affordances,
+        command_templates=command_templates,
+        session_continuity=session_continuity,
     )
 
     return OperationResult(
@@ -1423,9 +1594,18 @@ def show_task_diagnostics(base: Path, task_id: str) -> OperationResult:
                 "interaction_affordances": summarize_interaction_affordances_payload(
                     interaction_affordances
                 ),
+                "command_templates": summarize_command_templates_payload(
+                    command_templates
+                ),
+                "session_continuity": summarize_session_continuity_payload(
+                    session_continuity
+                ),
                 "user_response_context": summarize_user_response_context_payload(
                     user_response_context,
                     mode="diagnostics",
+                ),
+                "shell_handoff_contract": summarize_shell_handoff_contract_payload(
+                    shell_handoff_contract
                 ),
                 "timeline": timeline,
                 "debug_snapshot": debug_snapshot,

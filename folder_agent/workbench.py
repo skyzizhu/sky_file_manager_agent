@@ -7,7 +7,11 @@ from typing import Any, Dict, List, Optional
 from folder_core.operations import OperationResult, list_recent_tasks, list_recent_undoable_tasks, resolve_base
 
 from .context_layer import (
+    build_command_templates,
     build_interaction_affordances,
+    build_shell_primary_result,
+    build_session_continuity,
+    build_shell_handoff_contract,
     build_user_response_context,
     build_follow_up_references,
     build_post_execution_memory_summary,
@@ -21,7 +25,10 @@ from .observability import (
     build_compact_memory_view,
     build_health_report,
     build_metrics_report,
+    summarize_command_templates_payload,
     summarize_interaction_affordances_payload,
+    summarize_session_continuity_payload,
+    summarize_shell_handoff_contract_payload,
     summarize_user_response_context_payload,
 )
 from .task_catalog import list_rules
@@ -413,6 +420,34 @@ def _task_workbench_item(task: Dict[str, object]) -> WorkbenchItem:
             task_id=task_id,
         )
     )
+    command_templates = summarize_command_templates_payload(
+        build_command_templates(
+            context_summary,
+            interaction_affordances=interaction_affordances,
+            follow_up_references=follow_up_references,
+            pre_execution_context=pre_execution_context,
+            post_execution_memory_summary=post_execution_memory_summary,
+            policy_signals=context_summary.get("policy_signals"),
+            governance=governance,
+            recovery=recovery,
+            task_detail=task,
+            task_id=task_id,
+        )
+    )
+    session_continuity = summarize_session_continuity_payload(
+        build_session_continuity(
+            context_summary,
+            follow_up_references=follow_up_references,
+            command_templates=command_templates,
+            pre_execution_context=pre_execution_context,
+            post_execution_memory_summary=post_execution_memory_summary,
+            policy_signals=context_summary.get("policy_signals"),
+            governance=governance,
+            recovery=recovery,
+            task_detail=task,
+            task_id=task_id,
+        )
+    )
     user_response_context = summarize_user_response_context_payload(
         build_user_response_context(
             context_summary,
@@ -424,6 +459,24 @@ def _task_workbench_item(task: Dict[str, object]) -> WorkbenchItem:
             policy_signals=context_summary.get("policy_signals"),
         ),
         mode="handoff",
+    )
+    shell_handoff_contract = summarize_shell_handoff_contract_payload(
+        build_shell_handoff_contract(
+            primary_result=build_shell_primary_result(
+                {
+                    "status": task.get("status"),
+                    "message": task.get("message"),
+                    "outcome": task.get("outcome"),
+                    "task_id": task_id,
+                },
+                context_summary=context_summary,
+                task_id=task_id,
+            ),
+            user_response_context=user_response_context,
+            interaction_affordances=interaction_affordances,
+            command_templates=command_templates,
+            session_continuity=session_continuity,
+        )
     )
     needs_attention, pending, attention_reason, pending_reason = _task_attention(task, governance)
     timestamp = str(
@@ -448,11 +501,17 @@ def _task_workbench_item(task: Dict[str, object]) -> WorkbenchItem:
     governance["post_execution_memory_summary"] = dict(post_execution_memory_summary)
     governance["follow_up_references"] = dict(follow_up_references)
     governance["interaction_affordances"] = dict(interaction_affordances or {})
+    governance["command_templates"] = dict(command_templates or {})
+    governance["session_continuity"] = dict(session_continuity or {})
     governance["user_response_context"] = dict(user_response_context or {})
+    governance["shell_handoff_contract"] = dict(shell_handoff_contract or {})
     recovery["post_execution_memory_summary"] = dict(post_execution_memory_summary)
     recovery["follow_up_references"] = dict(follow_up_references)
     recovery["interaction_affordances"] = dict(interaction_affordances or {})
+    recovery["command_templates"] = dict(command_templates or {})
+    recovery["session_continuity"] = dict(session_continuity or {})
     recovery["user_response_context"] = dict(user_response_context or {})
+    recovery["shell_handoff_contract"] = dict(shell_handoff_contract or {})
     return WorkbenchItem(
         entry_id=f"task:{task.get('task_id', '')}",
         entry_type="task",
@@ -486,7 +545,10 @@ def _task_workbench_item(task: Dict[str, object]) -> WorkbenchItem:
             "post_execution_memory_summary": post_execution_memory_summary,
             "follow_up_references": follow_up_references,
             "interaction_affordances": interaction_affordances,
+            "command_templates": command_templates,
+            "session_continuity": session_continuity,
             "user_response_context": user_response_context,
+            "shell_handoff_contract": shell_handoff_contract,
         },
     )
 
@@ -1050,6 +1112,48 @@ def _orchestration_workbench_item(base: Path, run: Dict[str, object]) -> Workben
             run_id=run_id,
         )
     )
+    command_templates = summarize_command_templates_payload(
+        build_command_templates(
+            context_summary,
+            interaction_affordances=interaction_affordances,
+            follow_up_references=follow_up_references,
+            pre_execution_context=pre_execution_context,
+            post_execution_memory_summary=post_execution_memory_summary,
+            policy_signals=context_summary.get("policy_signals"),
+            governance=governance_payload,
+            recovery={
+                "available_actions": _orchestration_available_actions(run),
+                "restore_available": recoverable,
+                "compensation_state": str(compensation_payload.get("state", "")),
+                "task_id": compensation_payload.get("task_id"),
+                "run_id": run_id,
+            },
+            orchestration_run=run,
+            task_id=task_list[0] if task_list else "",
+            run_id=run_id,
+        )
+    )
+    session_continuity = summarize_session_continuity_payload(
+        build_session_continuity(
+            context_summary,
+            follow_up_references=follow_up_references,
+            command_templates=command_templates,
+            pre_execution_context=pre_execution_context,
+            post_execution_memory_summary=post_execution_memory_summary,
+            policy_signals=context_summary.get("policy_signals"),
+            governance=governance_payload,
+            recovery={
+                "available_actions": _orchestration_available_actions(run),
+                "restore_available": recoverable,
+                "compensation_state": str(compensation_payload.get("state", "")),
+                "task_id": compensation_payload.get("task_id"),
+                "run_id": run_id,
+            },
+            orchestration_run=run,
+            task_id=task_list[0] if task_list else "",
+            run_id=run_id,
+        )
+    )
     user_response_context = summarize_user_response_context_payload(
         build_user_response_context(
             context_summary,
@@ -1066,6 +1170,24 @@ def _orchestration_workbench_item(base: Path, run: Dict[str, object]) -> Workben
         "recovered"
         if status == "compensated"
         else ("pending" if status == "awaiting_receipt" or pending else _execution_outcome(status))
+    )
+    shell_handoff_contract = summarize_shell_handoff_contract_payload(
+        build_shell_handoff_contract(
+            primary_result=build_shell_primary_result(
+                {
+                    "status": run.get("status"),
+                    "message": run.get("message"),
+                    "outcome": outcome,
+                    "run_id": run_id,
+                },
+                context_summary=context_summary,
+                run_id=run_id,
+            ),
+            user_response_context=user_response_context,
+            interaction_affordances=interaction_affordances,
+            command_templates=command_templates,
+            session_continuity=session_continuity,
+        )
     )
     summary_parts = [
         f"origin={origin_payload.get('kind', 'request')}",
@@ -1097,7 +1219,10 @@ def _orchestration_workbench_item(base: Path, run: Dict[str, object]) -> Workben
             "post_execution_memory_summary": post_execution_memory_summary,
             "follow_up_references": follow_up_references,
             "interaction_affordances": interaction_affordances,
+            "command_templates": command_templates,
+            "session_continuity": session_continuity,
             "user_response_context": user_response_context,
+            "shell_handoff_contract": shell_handoff_contract,
         },
         recovery={
             "available_actions": _orchestration_available_actions(run),
@@ -1107,7 +1232,10 @@ def _orchestration_workbench_item(base: Path, run: Dict[str, object]) -> Workben
             "post_execution_memory_summary": post_execution_memory_summary,
             "follow_up_references": follow_up_references,
             "interaction_affordances": interaction_affordances,
+            "command_templates": command_templates,
+            "session_continuity": session_continuity,
             "user_response_context": user_response_context,
+            "shell_handoff_contract": shell_handoff_contract,
         },
         collaboration=collaboration,
         trace={"run_id": run_id, "request_id": origin_payload.get("request_id")},
@@ -1121,7 +1249,10 @@ def _orchestration_workbench_item(base: Path, run: Dict[str, object]) -> Workben
             "post_execution_memory_summary": post_execution_memory_summary,
             "follow_up_references": follow_up_references,
             "interaction_affordances": interaction_affordances,
+            "command_templates": command_templates,
+            "session_continuity": session_continuity,
             "user_response_context": user_response_context,
+            "shell_handoff_contract": shell_handoff_contract,
         },
     )
 

@@ -1832,6 +1832,24 @@ def infer_intent(text: str) -> AgentIntent:
             reason="Matched an external-interop request.",
         )
 
+    show_orchestration_match = re.search(
+        r"(?:show|get)\s+(?:details?\s+for\s+)?orchestration\s+(?P<run_id>[^\s]+)\s*$",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if show_orchestration_match:
+        run_id = _strip_quotes(show_orchestration_match.group("run_id"))
+        if run_id.lower() in {"report", "dashboard", "summary", "status"}:
+            show_orchestration_match = None
+        else:
+            return AgentIntent(
+                action="show",
+                resource_type="orchestration",
+                target=run_id,
+                confidence=0.88,
+                reason="Matched an explicit orchestration-detail request.",
+            )
+
     orchestration_match = re.search(
         r"(?:show|get|open)\s+(?:the\s+)?(?:orchestration|orchestrations|cross[- ]system(?:\s+chains?)?|task\s+chains?)(?:\s+(?:report|dashboard|summary|status))?\s*$",
         normalized,

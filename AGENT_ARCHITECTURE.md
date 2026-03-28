@@ -172,9 +172,55 @@ The following major stages are completed and review-cleared:
 
 Current stage:
 
-`Context / Memory Integration 阶段`
+`项目已完成（已通过最终全量测试与总体审查）`
 
-The previous major stage `Memory Layer 阶段` is now review-cleared and should be treated as complete.
+The previous major stage `用户级 CLI Shell 阶段` is now stage-review-cleared and should be treated as complete.
+
+## CLI Shell Goal
+
+The goal of this stage is to add a dedicated user-facing CLI shell that stays cleanly separated from the core runtime entrypoints while consuming the already completed shell-facing handoff contract.
+
+In this stage:
+
+- the CLI shell should accept natural-language input directly from users
+- the shell should call the existing runtime rather than reimplement planning, policy, or execution logic
+- the shell should only consume shell-facing contracts such as `shell_handoff_contract`
+- shell rendering should remain deterministic, sanitized, and explainability-focused
+
+## CLI Shell Slice Progress
+
+Implemented slices in the current stage so far:
+
+1. `CLI Shell Boundary And Entry Contract V1`
+- added a dedicated `folder_agent/cli_shell.py` user-facing entrypoint separate from `folder_agent/runner.py`
+- the shell now supports one-shot natural-language requests and renders shell-facing output in `concise` and `detailed` modes
+- the shell consumes the completed `shell_handoff_contract` instead of reading low-level runtime stores or rebuilding affordances/templates itself
+- the shell-facing boundary now includes a compact `primary_result` inside `shell_handoff_contract` so the shell can render the main result summary without reading internal execution payloads
+
+2. `CLI Shell Interactive Session Loop V1`
+- the dedicated shell now supports a minimal interactive loop in addition to one-shot requests
+- users can enter repeated natural-language requests within one session and each turn still goes through the formal runtime
+- the shell supports the minimal control commands `help`, `exit`, and `quit`
+
+3. `CLI Shell Session Continuity And Focus Prompt V1`
+- the shell now consumes `session_continuity` to render the current focus, carry-forward references, and carry-forward command-template context
+- the shell prompt now reflects current focus state such as task/run/recovery/governance context
+- continuity remains display-only and is not implicitly injected into the next runtime turn
+
+4. `CLI Shell Follow-Up Invocation Bridge V1`
+- the shell now supports safe follow-up invocation through the existing `command_templates`
+- users can trigger follow-up commands by number, `template <number>`, `template-id <target_id>`, and `template-type <template_type>`
+- the shell never calls executor internals directly; it routes the selected template text back through the formal runtime as a fresh request
+
+5. `CLI Shell Help, Modes, And Error UX V1`
+- the shell now supports stable `concise` and `detailed` rendering modes
+- help text, empty-state output, missing-template errors, and exit messaging are now first-class shell behavior
+- shell rendering and UX remain shell-only and do not alter planner, policy, executor, execution, or recovery semantics
+
+6. `CLI Shell Boundary Cleanup And Stage Closure V1`
+- the shell now uses a dedicated shell-view builder that only consumes `shell_handoff_contract`
+- shell rendering no longer depends on debug payloads, internal runtime stores, or low-level persistence details
+- the full CLI shell implementation package is now complete and ready for unified review / closure
 
 ## Context / Memory Integration Goal
 
@@ -242,17 +288,33 @@ Implemented and review-cleared slices so far:
 - runner, task diagnostics, orchestration detail/report, and workbench surfaces expose the same sanitized affordance shape
 - interaction affordances remain presentation-only and do not auto-trigger execution, recovery, recommendation, or changes to planner, policy, executor, or execution semantics
 
+11. `Memory-Aware Command Templates V1`
+- context now derives a unified `command_templates` contract for deterministic, shell-ready, reference-only follow-up commands
+- runner, task diagnostics, orchestration detail/report, and workbench surfaces expose the same sanitized command template shape
+- command templates remain presentation-only and do not auto-trigger execution, recovery, recommendation, or changes to planner, policy, executor, or execution semantics
+
+12. `Memory-Aware Session Continuity Contract V1`
+- context now derives a unified `session_continuity` contract for compact carry-forward state between turns
+- runner, task diagnostics, orchestration detail/report, and workbench surfaces expose the same sanitized continuity shape
+- session continuity remains explainability-only and does not auto-trigger execution, recovery, shell actions, or changes to planner, policy, executor, or execution semantics
+
+13. `CLI Shell Handoff Contract And Stage Closure V1`
+- context now derives a unified `shell_handoff_contract` contract that freezes the shell-facing boundary for the next major stage
+- runner, task diagnostics, orchestration detail/report, and workbench surfaces expose the same sanitized shell handoff shape
+- shell handoff remains presentation-only and does not implement the CLI shell itself or alter planner, policy, executor, execution, or recovery semantics
+
 ## Current Stage Status
 
 Current active focus:
 
-- `Context / Memory Integration 阶段`
-- latest completed and review-cleared slice: `Memory-Aware Interaction Affordances V1`
-- next slice should be planned and implemented from this point
+- `项目已完成（已通过最终全量测试与总体审查）`
+- the full `用户级 CLI Shell 阶段` is complete and stage-review-cleared
+- the final project-wide test pass and whole-project review are complete
+- no active implementation stage remains in the current roadmap
 
 Latest verified full-suite result in the current stage:
 
-- `683` tests passing
+- `688` tests passing
 
 ## Current Review Blockers
 
@@ -285,23 +347,12 @@ These are already fixed and should not regress:
 
 ## Planned Roadmap After Current Stage
 
-Once `Context / Memory Integration 阶段` is fully cleared, continue in this order:
-
-1. `用户级 CLI Shell 阶段`
-- build a dedicated user-facing CLI shell separate from the core runtime scripts
-- support natural-language CLI requests through a stable shell boundary
-- keep the CLI layer distinct from internal runtime entrypoints and internal module scripts
-
-2. `SQLite` upgrade
-- currently deferred by explicit product decision
-- do not start this unless the storage decision changes later
+The current planned implementation roadmap is finished.
 
 ## What Is Not Yet Developed
 
 Not yet completed as a major-stage outcome:
 
-- full `Context / Memory Integration` stage
-- dedicated user-facing CLI shell stage
 - optional `SQLite` memory backend, which is intentionally deferred for now
 
 ## Resume Checklist For Next Session
@@ -310,13 +361,13 @@ When development resumes, do this in order:
 
 1. Read this file.
 2. Run `git status --short`.
-3. Confirm the current stage is `Context / Memory Integration 阶段`.
-4. Confirm the latest completed slice is `Memory-Aware Interaction Affordances V1`.
-5. Ask the planning agent for the next conservative integration slice.
-6. Have the coding agent implement that slice.
-7. Have the review agent test and review the completed slice.
-8. Update this document again before moving to the next slice.
+3. Confirm the current status is `项目已完成（已通过最终全量测试与总体审查）`.
+4. Confirm the previous stage `用户级 CLI Shell 阶段` is stage-review-cleared and complete.
+5. Treat the current implementation roadmap as complete.
+6. Only resume development if a new product requirement is added.
+7. Keep `SQLite` deferred and outside the active completion scope unless the storage decision changes later.
+8. If new work starts, create a new roadmap section rather than reopening closed stages without cause.
 
 ## Current Project Position In One Sentence
 
-The project already has completed Context and Memory layers; the active work now is conservative `Context / Memory Integration`, after which the next planned major stage is a dedicated user-facing CLI shell separate from the core runtime.
+The project has completed the full implementation roadmap, passed the final project-wide test pass and whole-project review, and only keeps `SQLite` as an explicitly deferred future option.

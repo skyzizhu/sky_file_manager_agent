@@ -5,10 +5,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from folder_agent.context_layer import (
+    build_command_templates,
     build_follow_up_references,
     build_interaction_affordances,
     build_post_execution_memory_summary,
     build_runtime_context,
+    build_shell_primary_result,
+    build_session_continuity,
+    build_shell_handoff_contract,
     build_user_response_context,
     render_user_response_context,
 )
@@ -695,3 +699,187 @@ class ContextMemoryIntegrationTests(unittest.TestCase):
         affordances = build_interaction_affordances({})
         self.assertEqual(affordances["status"], "empty")
         self.assertEqual(affordances["items"], [])
+
+    def test_command_templates_are_deterministic_and_compact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            context = build_runtime_context(
+                agent_input=SimpleNamespace(cwd=tmpdir, source="terminal", session_id="sess-cmd", metadata={}),
+                request_id="req-cmd",
+                structured_request=SimpleNamespace(
+                    action="delete",
+                    resource_type="file",
+                    flow_type=None,
+                    target="notes.txt",
+                ),
+                policy=None,
+                execute_requested=True,
+                effective_execute=True,
+                force=False,
+                approve_risky=False,
+            )
+            follow_up = build_follow_up_references(
+                context.to_dict(),
+                post_execution_memory_summary={
+                    "status": "ready",
+                    "recent_lineage": {
+                        "related_task_id": "task-123",
+                        "history_reference": {"task_id": "task-122"},
+                    },
+                    "recent_orchestration_or_delivery": {
+                        "recent_orchestration_ref": {"run_id": "run-9"},
+                    },
+                },
+                task_detail={"task_id": "task-123", "undoable": True, "can_redo": True, "can_replay": True},
+                governance={"approval_state": "policy_blocked", "protected_constraints_hit": True},
+                recovery={"available_actions": [{"action": "undo"}], "restore_available": True},
+                task_id="task-123",
+                run_id="run-9",
+            )
+            affordances = build_interaction_affordances(
+                context.to_dict(),
+                follow_up_references=follow_up,
+                pre_execution_context=context.to_dict()["pre_execution_context"],
+                post_execution_memory_summary={"status": "ready"},
+                policy_signals=context.to_dict()["policy_signals"],
+                governance={"approval_state": "policy_blocked", "protected_constraints_hit": True},
+                recovery={"available_actions": [{"action": "undo"}], "restore_available": True},
+                task_detail={"task_id": "task-123", "undoable": True, "can_redo": True, "can_replay": True},
+                orchestration_run={"run_id": "run-9", "delivery": {"status": "awaiting_receipt"}},
+                task_id="task-123",
+                run_id="run-9",
+            )
+            templates = build_command_templates(
+                context.to_dict(),
+                interaction_affordances=affordances,
+                follow_up_references=follow_up,
+                pre_execution_context=context.to_dict()["pre_execution_context"],
+                post_execution_memory_summary={"status": "ready"},
+                policy_signals=context.to_dict()["policy_signals"],
+                governance={"approval_state": "policy_blocked", "protected_constraints_hit": True},
+                recovery={"available_actions": [{"action": "undo"}], "restore_available": True},
+                task_detail={"task_id": "task-123", "undoable": True, "can_redo": True, "can_replay": True},
+                orchestration_run={"run_id": "run-9", "delivery": {"status": "awaiting_receipt"}},
+                task_id="task-123",
+                run_id="run-9",
+            )
+
+            self.assertEqual(templates["status"], "ready")
+            template_types = {item["template_type"] for item in templates["items"]}
+            self.assertIn("show_task_detail", template_types)
+            self.assertIn("undo_task", template_types)
+            self.assertIn("redo_task", template_types)
+            self.assertIn("replay_task", template_types)
+            self.assertIn("show_orchestration_detail", template_types)
+            self.assertIn("confirm_orchestration_receipt", template_types)
+            self.assertIn("show_governance_dashboard", template_types)
+            self.assertIn("show_recovery_center", template_types)
+            for item in templates["items"]:
+                self.assertTrue(item["command_text"])
+                self.assertTrue(item["natural_language_form"])
+                self.assertTrue(item["reason"])
+            self.assertNotIn("payload", json.dumps(templates, ensure_ascii=False))
+            self.assertNotIn("secret", json.dumps(templates, ensure_ascii=False))
+
+    def test_command_templates_have_stable_empty_state(self) -> None:
+        templates = build_command_templates({})
+        self.assertEqual(templates["status"], "empty")
+        self.assertEqual(templates["items"], [])
+
+    def test_session_continuity_and_shell_handoff_are_compact_and_stable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            context = build_runtime_context(
+                agent_input=SimpleNamespace(cwd=tmpdir, source="terminal", session_id="sess-shell", metadata={}),
+                request_id="req-shell",
+                structured_request=SimpleNamespace(
+                    action="delete",
+                    resource_type="file",
+                    flow_type=None,
+                    target="notes.txt",
+                ),
+                policy=None,
+                execute_requested=True,
+                effective_execute=True,
+                force=False,
+                approve_risky=False,
+            )
+            follow_up = {
+                "status": "ready",
+                "related_task_id": "task-1",
+                "undo_candidate_task_id": "task-1",
+                "related_orchestration_run_id": "run-1",
+                "related_recovery_entry": {"entry_id": "task:task-1"},
+                "related_governance_review_ref": {"entry_id": "task:task-1"},
+            }
+            command_templates = {
+                "status": "ready",
+                "items": [
+                    {
+                        "template_type": "undo_task",
+                        "label": "Undo task",
+                        "command_text": "undo task task-1",
+                        "natural_language_form": "Undo task task-1",
+                        "target_id": "task-1",
+                        "requires_confirmation": True,
+                        "safe_preview_first": True,
+                        "reason": "undoable_task_history_is_available",
+                    }
+                ],
+            }
+            session_continuity = build_session_continuity(
+                context.to_dict(),
+                follow_up_references=follow_up,
+                command_templates=command_templates,
+                pre_execution_context=context.to_dict()["pre_execution_context"],
+                post_execution_memory_summary={"status": "ready"},
+                policy_signals=context.to_dict()["policy_signals"],
+                governance={"approval_state": "policy_blocked"},
+                recovery={"restore_available": True, "queue": "recovery_center"},
+                task_detail={"task_id": "task-1"},
+                orchestration_run={"run_id": "run-1"},
+                task_id="task-1",
+                run_id="run-1",
+            )
+            user_response = build_user_response_context(
+                context.to_dict(),
+                pre_execution_context=context.to_dict()["pre_execution_context"],
+                post_execution_memory_summary={"status": "ready"},
+                follow_up_references=follow_up,
+                planner_hints=context.to_dict()["planner_hints"],
+                policy_signals=context.to_dict()["policy_signals"],
+            )
+            handoff = build_shell_handoff_contract(
+                primary_result=build_shell_primary_result(
+                    {
+                        "status": "executed",
+                        "outcome": "success",
+                        "message": "Deleted notes.txt",
+                    },
+                    context_summary=context.to_dict(),
+                    task_id="task-1",
+                    run_id="run-1",
+                ),
+                user_response_context=user_response,
+                interaction_affordances={"status": "empty", "items": []},
+                command_templates=command_templates,
+                session_continuity=session_continuity,
+            )
+
+            self.assertEqual(session_continuity["status"], "ready")
+            self.assertEqual(session_continuity["focus"]["task_id"], "task-1")
+            self.assertEqual(session_continuity["active_handoff"]["status"], "ready")
+            self.assertEqual(session_continuity["carry_forward_command_templates"]["count"], 1)
+            self.assertNotIn("payload", json.dumps(session_continuity, ensure_ascii=False))
+            self.assertEqual(handoff["status"], "ready")
+            self.assertEqual(handoff["mode"], "handoff")
+            self.assertIn("primary_result", handoff["required_fields"])
+            self.assertEqual(handoff["primary_result"]["status"], "executed")
+            self.assertEqual(handoff["primary_result"]["task_id"], "task-1")
+            self.assertIn("session_continuity", handoff["required_fields"])
+            self.assertEqual(handoff["command_templates"]["items"][0]["template_type"], "undo_task")
+            self.assertNotIn("secret", json.dumps(handoff, ensure_ascii=False))
+
+    def test_session_continuity_and_shell_handoff_have_empty_state(self) -> None:
+        continuity = build_session_continuity({})
+        handoff = build_shell_handoff_contract()
+        self.assertEqual(continuity["status"], "empty")
+        self.assertEqual(handoff["status"], "empty")

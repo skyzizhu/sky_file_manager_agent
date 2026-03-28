@@ -517,6 +517,157 @@ def _normalize_interaction_affordances(payload: object) -> Dict[str, object]:
     }
 
 
+def _normalize_command_template_entry(payload: object) -> Dict[str, object]:
+    entry = payload if isinstance(payload, dict) else {}
+    return {
+        "template_type": _normalize_string(entry.get("template_type")),
+        "label": _normalize_string(entry.get("label")),
+        "command_text": _normalize_string(entry.get("command_text")),
+        "natural_language_form": _normalize_string(entry.get("natural_language_form")),
+        "target_id": _normalize_string(entry.get("target_id")),
+        "requires_confirmation": _normalize_bool(
+            entry.get("requires_confirmation"),
+            default=False,
+        ),
+        "safe_preview_first": _normalize_bool(entry.get("safe_preview_first"), default=False),
+        "reason": _normalize_string(entry.get("reason")),
+    }
+
+
+def _normalize_command_templates(payload: object) -> Dict[str, object]:
+    templates = payload if isinstance(payload, dict) else {}
+    items_payload = templates.get("items")
+    items: List[Dict[str, object]] = []
+    if isinstance(items_payload, list):
+        items = [
+            _normalize_command_template_entry(item)
+            for item in items_payload
+            if isinstance(item, dict)
+        ]
+    status = _normalize_string(templates.get("status")) or ("ready" if items else "empty")
+    return {
+        "status": status,
+        "items": items,
+        "warnings": _normalize_string_list(templates.get("warnings")),
+    }
+
+
+def _normalize_session_continuity(payload: object) -> Dict[str, object]:
+    continuity = payload if isinstance(payload, dict) else {}
+    focus = _dict_value(continuity.get("focus"))
+    carry_refs = _dict_value(continuity.get("carry_forward_references"))
+    carry_templates = _dict_value(continuity.get("carry_forward_command_templates"))
+    handoff = _dict_value(continuity.get("active_handoff"))
+    recent_focus = _dict_value(continuity.get("recent_focus"))
+    return {
+        "status": _normalize_string(continuity.get("status")) or "empty",
+        "focus": {
+            "request_id": _normalize_string(focus.get("request_id")),
+            "task_id": _normalize_string(focus.get("task_id")),
+            "run_id": _normalize_string(focus.get("run_id")),
+            "recovery_entry_id": _normalize_string(focus.get("recovery_entry_id")),
+            "governance_entry_id": _normalize_string(focus.get("governance_entry_id")),
+            "target": _normalize_string(focus.get("target")),
+            "resource_type": _normalize_string(focus.get("resource_type")),
+        },
+        "carry_forward_references": {
+            "related_task_id": _normalize_string(carry_refs.get("related_task_id")),
+            "related_orchestration_run_id": _normalize_string(
+                carry_refs.get("related_orchestration_run_id")
+            ),
+            "recent_similar_request_id": _normalize_string(
+                carry_refs.get("recent_similar_request_id")
+            ),
+            "history_reference": {
+                "request_id": _normalize_string(
+                    _dict_value(carry_refs.get("history_reference")).get("request_id")
+                ),
+                "task_id": _normalize_string(
+                    _dict_value(carry_refs.get("history_reference")).get("task_id")
+                ),
+                "run_id": _normalize_string(
+                    _dict_value(carry_refs.get("history_reference")).get("run_id")
+                ),
+                "relation_type": _normalize_string(
+                    _dict_value(carry_refs.get("history_reference")).get("relation_type")
+                ),
+            },
+            "recovery_entry_id": _normalize_string(carry_refs.get("recovery_entry_id")),
+            "governance_entry_id": _normalize_string(carry_refs.get("governance_entry_id")),
+        },
+        "carry_forward_command_templates": {
+            "status": _normalize_string(carry_templates.get("status")) or "empty",
+            "count": _normalize_int(carry_templates.get("count"), default=0),
+            "items": [
+                _normalize_command_template_entry(item)
+                for item in carry_templates.get("items", [])
+                if isinstance(item, dict)
+            ],
+        },
+        "active_handoff": {
+            "status": _normalize_string(handoff.get("status")) or "empty",
+            "queue": _normalize_string(handoff.get("queue")),
+            "required_action": _normalize_string(handoff.get("required_action")),
+            "assignee_role": _normalize_string(handoff.get("assignee_role")),
+            "primary_channel": _normalize_string(handoff.get("primary_channel")),
+            "review_state": _normalize_string(handoff.get("review_state")),
+            "recovery_available": _normalize_bool(handoff.get("recovery_available"), default=False),
+        },
+        "recent_focus": {
+            "target": _normalize_string(recent_focus.get("target")),
+            "resource_type": _normalize_string(recent_focus.get("resource_type")),
+            "repeated_operation_count": _normalize_int(
+                recent_focus.get("repeated_operation_count"),
+                default=0,
+            ),
+            "recent_failure_count": _normalize_int(
+                recent_focus.get("recent_failure_count"),
+                default=0,
+            ),
+            "recent_delivery_instability_count": _normalize_int(
+                recent_focus.get("recent_delivery_instability_count"),
+                default=0,
+            ),
+        },
+        "reference_memory_ids": _normalize_string_list(continuity.get("reference_memory_ids")),
+        "warnings": _normalize_string_list(continuity.get("warnings")),
+    }
+
+
+def _normalize_shell_handoff_contract(payload: object) -> Dict[str, object]:
+    handoff = payload if isinstance(payload, dict) else {}
+    return {
+        "status": _normalize_string(handoff.get("status")) or "empty",
+        "contract_version": _normalize_string(handoff.get("contract_version")) or "1.0",
+        "mode": _normalize_string(handoff.get("mode")) or "handoff",
+        "required_fields": _normalize_string_list(handoff.get("required_fields")),
+        "primary_result": _normalize_shell_primary_result(handoff.get("primary_result")),
+        "user_response_context": _normalize_user_response_context(
+            handoff.get("user_response_context")
+        ),
+        "interaction_affordances": _normalize_interaction_affordances(
+            handoff.get("interaction_affordances")
+        ),
+        "command_templates": _normalize_command_templates(handoff.get("command_templates")),
+        "session_continuity": _normalize_session_continuity(handoff.get("session_continuity")),
+        "warnings": _normalize_string_list(handoff.get("warnings")),
+    }
+
+
+def _normalize_shell_primary_result(payload: object) -> Dict[str, object]:
+    result = payload if isinstance(payload, dict) else {}
+    return {
+        "status": _normalize_string(result.get("status")) or "unknown",
+        "outcome": _normalize_string(result.get("outcome")),
+        "message": _normalize_string(result.get("message")),
+        "action": _normalize_string(result.get("action")),
+        "resource_type": _normalize_string(result.get("resource_type")),
+        "target": _normalize_string(result.get("target")),
+        "task_id": _normalize_string(result.get("task_id")),
+        "run_id": _normalize_string(result.get("run_id")),
+    }
+
+
 def _normalize_related_memory_overview(payload: object) -> Dict[str, object]:
     overview = payload if isinstance(payload, dict) else {}
     counts = _dict_value(overview.get("by_type"))
@@ -1635,6 +1786,22 @@ def normalize_interaction_affordances(payload: object) -> Dict[str, object]:
     return _normalize_interaction_affordances(payload)
 
 
+def normalize_command_templates(payload: object) -> Dict[str, object]:
+    return _normalize_command_templates(payload)
+
+
+def normalize_session_continuity(payload: object) -> Dict[str, object]:
+    return _normalize_session_continuity(payload)
+
+
+def normalize_shell_handoff_contract(payload: object) -> Dict[str, object]:
+    return _normalize_shell_handoff_contract(payload)
+
+
+def normalize_shell_primary_result(payload: object) -> Dict[str, object]:
+    return _normalize_shell_primary_result(payload)
+
+
 def normalize_user_response_render_mode(mode: object) -> str:
     normalized = _normalize_string(mode)
     if normalized in USER_RESPONSE_RENDER_MODES:
@@ -2101,6 +2268,280 @@ def build_interaction_affordances(
     )
 
 
+def build_command_templates(
+    context_summary: object = None,
+    *,
+    interaction_affordances: object = None,
+    follow_up_references: object = None,
+    pre_execution_context: object = None,
+    post_execution_memory_summary: object = None,
+    policy_signals: object = None,
+    governance: object = None,
+    recovery: object = None,
+    task_detail: object = None,
+    orchestration_run: object = None,
+    task_id: str = "",
+    run_id: str = "",
+) -> Dict[str, object]:
+    normalized_context = normalize_context_summary(context_summary) if context_summary is not None else {}
+    affordance_payload = _normalize_interaction_affordances(interaction_affordances)
+    follow_payload = _normalize_follow_up_references(follow_up_references)
+    pre_payload = _normalize_pre_execution_context(pre_execution_context)
+    post_payload = _normalize_post_execution_memory_summary(post_execution_memory_summary)
+    signal_payload = _normalize_policy_signals(policy_signals)
+    governance_payload = _dict_value(governance)
+    recovery_payload = _dict_value(recovery)
+    task_payload = _dict_value(task_detail)
+    run_payload = _dict_value(orchestration_run)
+    workspace_payload = _dict_value(normalized_context.get("workspace"))
+
+    current_task_id = (
+        _normalize_string(task_id)
+        or _normalize_string(task_payload.get("task_id"))
+        or _normalize_string(follow_payload.get("related_task_id"))
+        or _normalize_string(follow_payload.get("undo_candidate_task_id"))
+    )
+    current_run_id = (
+        _normalize_string(run_id)
+        or _normalize_string(run_payload.get("run_id"))
+        or _normalize_string(follow_payload.get("related_orchestration_run_id"))
+    )
+    current_request_id = _normalize_string(workspace_payload.get("request_id"))
+
+    governance_entry = _dict_value(follow_payload.get("related_governance_review_ref"))
+    recovery_entry = _dict_value(follow_payload.get("related_recovery_entry"))
+    recent_request_ref = _dict_value(follow_payload.get("recent_similar_request_ref"))
+    history_reference = _dict_value(follow_payload.get("history_reference"))
+
+    items: List[Dict[str, object]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add_template(
+        template_type: str,
+        *,
+        label: str,
+        command_text: str,
+        natural_language_form: str,
+        target_id: str,
+        requires_confirmation: bool,
+        safe_preview_first: bool,
+        reason: str,
+    ) -> None:
+        normalized = _normalize_command_template_entry(
+            {
+                "template_type": template_type,
+                "label": label,
+                "command_text": command_text,
+                "natural_language_form": natural_language_form,
+                "target_id": target_id,
+                "requires_confirmation": requires_confirmation,
+                "safe_preview_first": safe_preview_first,
+                "reason": reason,
+            }
+        )
+        key = (
+            _normalize_string(normalized.get("template_type")),
+            _normalize_string(normalized.get("target_id")),
+            _normalize_string(normalized.get("command_text")),
+        )
+        if not key[0] or not key[2] or key in seen:
+            return
+        seen.add(key)
+        items.append(normalized)
+
+    for affordance in affordance_payload.get("items", []):
+        if not isinstance(affordance, dict):
+            continue
+        affordance_type = _normalize_string(affordance.get("affordance_type"))
+        target = _normalize_string(affordance.get("target_id"))
+        reason = _normalize_string(affordance.get("reason")) or "follow_up_context_is_available"
+        requires_confirmation = _normalize_bool(
+            affordance.get("requires_explicit_confirmation"),
+            default=False,
+        )
+        if affordance_type in {"inspect_task", "show_task_detail"} and target:
+            add_template(
+                "show_task_detail",
+                label="Show task detail",
+                command_text=f"show task {target}",
+                natural_language_form=f"Show task {target}",
+                target_id=target,
+                requires_confirmation=False,
+                safe_preview_first=False,
+                reason=reason,
+            )
+        elif affordance_type == "undo_candidate" and target:
+            add_template(
+                "undo_task",
+                label="Undo task",
+                command_text=f"undo task {target}",
+                natural_language_form=f"Undo task {target}",
+                target_id=target,
+                requires_confirmation=True,
+                safe_preview_first=True,
+                reason=reason,
+            )
+        elif affordance_type == "redo_candidate" and target:
+            add_template(
+                "redo_task",
+                label="Redo task",
+                command_text=f"redo task {target}",
+                natural_language_form=f"Redo task {target}",
+                target_id=target,
+                requires_confirmation=True,
+                safe_preview_first=True,
+                reason=reason,
+            )
+        elif affordance_type == "replay_candidate" and target:
+            add_template(
+                "replay_task",
+                label="Replay task",
+                command_text=f"replay task {target}",
+                natural_language_form=f"Replay task {target}",
+                target_id=target,
+                requires_confirmation=True,
+                safe_preview_first=True,
+                reason=reason,
+            )
+        elif affordance_type == "show_orchestration_detail" and target:
+            add_template(
+                "show_orchestration_detail",
+                label="Show orchestration detail",
+                command_text=f"show orchestration {target}",
+                natural_language_form=f"Show orchestration {target}",
+                target_id=target,
+                requires_confirmation=False,
+                safe_preview_first=False,
+                reason=reason,
+            )
+        elif affordance_type == "retry_candidate" and target:
+            add_template(
+                "retry_orchestration",
+                label="Retry orchestration",
+                command_text=f"retry orchestration {target}",
+                natural_language_form=f"Retry orchestration {target}",
+                target_id=target,
+                requires_confirmation=False,
+                safe_preview_first=True,
+                reason=reason,
+            )
+        elif affordance_type == "compensate_candidate" and target:
+            add_template(
+                "compensate_orchestration",
+                label="Compensate orchestration",
+                command_text=f"compensate orchestration {target}",
+                natural_language_form=f"Compensate orchestration {target}",
+                target_id=target,
+                requires_confirmation=True,
+                safe_preview_first=True,
+                reason=reason,
+            )
+        elif affordance_type == "confirm_candidate":
+            confirmation_target = current_run_id or target
+            if confirmation_target:
+                add_template(
+                    "confirm_orchestration_receipt",
+                    label="Confirm orchestration receipt",
+                    command_text=f"confirm receipt for orchestration {confirmation_target}",
+                    natural_language_form=f"Confirm receipt for orchestration {confirmation_target}",
+                    target_id=confirmation_target,
+                    requires_confirmation=True,
+                    safe_preview_first=True,
+                    reason=reason,
+                )
+        elif affordance_type == "review_governance_item":
+            add_template(
+                "show_governance_dashboard",
+                label="Show governance dashboard",
+                command_text="show governance dashboard",
+                natural_language_form="Show governance dashboard",
+                target_id=(
+                    target
+                    or _normalize_string(governance_entry.get("entry_id"))
+                    or current_task_id
+                    or current_run_id
+                    or current_request_id
+                ),
+                requires_confirmation=False,
+                safe_preview_first=False,
+                reason=reason,
+            )
+        elif affordance_type == "open_recovery_item":
+            add_template(
+                "show_recovery_center",
+                label="Show recovery center",
+                command_text="show recovery center",
+                natural_language_form="Show recovery center",
+                target_id=(
+                    target
+                    or _normalize_string(recovery_entry.get("entry_id"))
+                    or current_task_id
+                    or current_run_id
+                ),
+                requires_confirmation=False,
+                safe_preview_first=False,
+                reason=reason,
+            )
+        elif affordance_type == "inspect_history_reference":
+            history_task_id = _normalize_string(history_reference.get("task_id"))
+            history_run_id = _normalize_string(history_reference.get("run_id"))
+            if history_task_id:
+                add_template(
+                    "show_task_detail",
+                    label="Show linked task detail",
+                    command_text=f"show task {history_task_id}",
+                    natural_language_form=f"Show task {history_task_id}",
+                    target_id=history_task_id,
+                    requires_confirmation=False,
+                    safe_preview_first=False,
+                    reason=reason,
+                )
+            elif history_run_id:
+                add_template(
+                    "show_orchestration_detail",
+                    label="Show linked orchestration detail",
+                    command_text=f"show orchestration {history_run_id}",
+                    natural_language_form=f"Show orchestration {history_run_id}",
+                    target_id=history_run_id,
+                    requires_confirmation=False,
+                    safe_preview_first=False,
+                    reason=reason,
+                )
+        elif affordance_type == "inspect_request":
+            request_target = _normalize_string(recent_request_ref.get("request_id")) or target
+            if request_target:
+                add_template(
+                    "show_recent_tasks",
+                    label="Show recent tasks",
+                    command_text="show recent tasks",
+                    natural_language_form="Show recent tasks",
+                    target_id=request_target,
+                    requires_confirmation=False,
+                    safe_preview_first=False,
+                    reason=reason,
+                )
+
+    warnings: List[str] = []
+    for source in (
+        affordance_payload.get("warnings"),
+        follow_payload.get("warnings"),
+        pre_payload.get("warnings"),
+        post_payload.get("warnings"),
+        signal_payload.get("warnings"),
+    ):
+        for warning in _normalize_string_list(source):
+            if warning not in warnings:
+                warnings.append(warning)
+
+    return _normalize_command_templates(
+        {
+            "status": "ready" if items else "empty",
+            "items": items,
+            "warnings": warnings,
+        }
+    )
+
+
 def build_follow_up_references(
     context_summary: object = None,
     *,
@@ -2431,6 +2872,276 @@ def build_user_response_context(
                 "warnings": _normalize_string_list(follow_payload.get("warnings")),
             },
             "reference_memory_ids": reference_memory_ids[:8],
+            "warnings": warnings,
+        }
+    )
+
+
+def build_session_continuity(
+    context_summary: object = None,
+    *,
+    follow_up_references: object = None,
+    command_templates: object = None,
+    pre_execution_context: object = None,
+    post_execution_memory_summary: object = None,
+    policy_signals: object = None,
+    governance: object = None,
+    recovery: object = None,
+    task_detail: object = None,
+    orchestration_run: object = None,
+    task_id: str = "",
+    run_id: str = "",
+) -> Dict[str, object]:
+    normalized_context = normalize_context_summary(context_summary) if context_summary is not None else {}
+    follow_payload = _normalize_follow_up_references(follow_up_references)
+    template_payload = _normalize_command_templates(command_templates)
+    pre_payload = _normalize_pre_execution_context(pre_execution_context)
+    post_payload = _normalize_post_execution_memory_summary(post_execution_memory_summary)
+    signal_payload = _normalize_policy_signals(policy_signals)
+    governance_payload = _dict_value(governance)
+    recovery_payload = _dict_value(recovery)
+    task_payload = _dict_value(task_detail)
+    run_payload = _dict_value(orchestration_run)
+    request_payload = _dict_value(normalized_context.get("request"))
+    workspace_payload = _dict_value(normalized_context.get("workspace"))
+    collaboration_payload = _dict_value(normalized_context.get("collaboration"))
+
+    current_task_id = (
+        _normalize_string(task_id)
+        or _normalize_string(task_payload.get("task_id"))
+        or _normalize_string(follow_payload.get("related_task_id"))
+        or _normalize_string(follow_payload.get("undo_candidate_task_id"))
+    )
+    current_run_id = (
+        _normalize_string(run_id)
+        or _normalize_string(run_payload.get("run_id"))
+        or _normalize_string(follow_payload.get("related_orchestration_run_id"))
+    )
+    recovery_entry = _dict_value(follow_payload.get("related_recovery_entry"))
+    governance_entry = _dict_value(follow_payload.get("related_governance_review_ref"))
+    request_ref = _dict_value(follow_payload.get("recent_similar_request_ref"))
+    history_reference = _dict_value(follow_payload.get("history_reference"))
+    has_recovery_entry = any(_normalize_string(value) for value in recovery_entry.values())
+    has_governance_entry = any(_normalize_string(value) for value in governance_entry.values())
+
+    active_queue = (
+        _normalize_string(recovery_payload.get("queue"))
+        or _normalize_string(collaboration_payload.get("queue"))
+    )
+    required_action = (
+        _normalize_string(collaboration_payload.get("required_action"))
+        or ("review" if has_governance_entry else ("recover" if has_recovery_entry else ""))
+    )
+    assignee_role = _normalize_string(collaboration_payload.get("assignee_role"))
+    primary_channel = _normalize_string(collaboration_payload.get("primary_channel"))
+    review_state = (
+        _normalize_string(governance_payload.get("approval_state"))
+        or ("recovery_ready" if has_recovery_entry else "")
+    )
+    recovery_available = any(
+        [
+            _normalize_bool(recovery_payload.get("restore_available"), default=False),
+            bool(_dict_value(recovery_payload).get("available_actions")),
+            has_recovery_entry,
+            bool(_normalize_string(follow_payload.get("undo_candidate_task_id"))),
+        ]
+    )
+
+    template_items = template_payload.get("items")
+    compact_templates = template_items[:6] if isinstance(template_items, list) else []
+    reference_memory_ids: List[str] = []
+    for source in (
+        follow_payload.get("reference_memory_ids"),
+        pre_payload.get("reference_memory_ids"),
+        post_payload.get("reference_memory_ids"),
+        signal_payload.get("reference_memory_ids"),
+    ):
+        for memory_id in _normalize_string_list(source):
+            if memory_id not in reference_memory_ids:
+                reference_memory_ids.append(memory_id)
+    warnings: List[str] = []
+    for source in (
+        follow_payload.get("warnings"),
+        template_payload.get("warnings"),
+        pre_payload.get("warnings"),
+        post_payload.get("warnings"),
+        signal_payload.get("warnings"),
+    ):
+        for warning in _normalize_string_list(source):
+            if warning not in warnings:
+                warnings.append(warning)
+
+    has_any = any(
+        [
+            current_task_id,
+            current_run_id,
+            has_recovery_entry,
+            has_governance_entry,
+            compact_templates,
+            active_queue,
+            _normalize_string(request_payload.get("target")),
+            reference_memory_ids,
+        ]
+    )
+    return _normalize_session_continuity(
+        {
+            "status": "ready" if has_any else "empty",
+            "focus": {
+                "request_id": _normalize_string(workspace_payload.get("request_id")),
+                "task_id": current_task_id,
+                "run_id": current_run_id,
+                "recovery_entry_id": _normalize_string(recovery_entry.get("entry_id")),
+                "governance_entry_id": _normalize_string(governance_entry.get("entry_id")),
+                "target": _normalize_string(request_payload.get("target")),
+                "resource_type": _normalize_string(request_payload.get("resource_type")),
+            },
+            "carry_forward_references": {
+                "related_task_id": _normalize_string(follow_payload.get("related_task_id")),
+                "related_orchestration_run_id": _normalize_string(
+                    follow_payload.get("related_orchestration_run_id")
+                ),
+                "recent_similar_request_id": _normalize_string(request_ref.get("request_id")),
+                "history_reference": history_reference,
+                "recovery_entry_id": _normalize_string(recovery_entry.get("entry_id")),
+                "governance_entry_id": _normalize_string(governance_entry.get("entry_id")),
+            },
+            "carry_forward_command_templates": {
+                "status": "ready" if compact_templates else "empty",
+                "count": len(compact_templates),
+                "items": compact_templates,
+            },
+            "active_handoff": {
+                "status": "ready"
+                if any([active_queue, required_action, review_state, recovery_available])
+                else "empty",
+                "queue": active_queue,
+                "required_action": required_action,
+                "assignee_role": assignee_role,
+                "primary_channel": primary_channel,
+                "review_state": review_state,
+                "recovery_available": recovery_available,
+            },
+            "recent_focus": {
+                "target": _normalize_string(request_payload.get("target")),
+                "resource_type": _normalize_string(request_payload.get("resource_type")),
+                "repeated_operation_count": _normalize_int(
+                    _dict_value(pre_payload.get("recent_repeated_operations")).get("count"),
+                    default=_normalize_int(signal_payload.get("repeated_target_operation_count"), default=0),
+                ),
+                "recent_failure_count": _normalize_int(
+                    _dict_value(post_payload.get("recent_target_failures")).get("count"),
+                    default=_normalize_int(signal_payload.get("recent_failure_count"), default=0),
+                ),
+                "recent_delivery_instability_count": _normalize_int(
+                    signal_payload.get("recent_delivery_instability_count"),
+                    default=0,
+                ),
+            },
+            "reference_memory_ids": reference_memory_ids[:8],
+            "warnings": warnings,
+        }
+    )
+
+
+def build_shell_primary_result(
+    result_summary: object = None,
+    *,
+    context_summary: object = None,
+    task_id: str = "",
+    run_id: str = "",
+) -> Dict[str, object]:
+    normalized_context = normalize_context_summary(context_summary) if context_summary is not None else {}
+    summary_payload = _dict_value(result_summary)
+    nested_result = _dict_value(summary_payload.get("result"))
+    request_payload = _dict_value(normalized_context.get("request"))
+
+    status = (
+        _normalize_string(summary_payload.get("status"))
+        or _normalize_string(nested_result.get("status"))
+        or "unknown"
+    )
+    outcome = (
+        _normalize_string(summary_payload.get("outcome"))
+        or _normalize_string(nested_result.get("outcome"))
+    )
+    message = (
+        _normalize_string(summary_payload.get("message"))
+        or _normalize_string(nested_result.get("message"))
+    )
+
+    return _normalize_shell_primary_result(
+        {
+            "status": status,
+            "outcome": outcome,
+            "message": message,
+            "action": _normalize_string(summary_payload.get("action"))
+            or _normalize_string(request_payload.get("action")),
+            "resource_type": _normalize_string(summary_payload.get("resource_type"))
+            or _normalize_string(request_payload.get("resource_type")),
+            "target": _normalize_string(summary_payload.get("target"))
+            or _normalize_string(request_payload.get("target")),
+            "task_id": _normalize_string(task_id)
+            or _normalize_string(summary_payload.get("task_id"))
+            or _normalize_string(nested_result.get("task_id")),
+            "run_id": _normalize_string(run_id)
+            or _normalize_string(summary_payload.get("run_id"))
+            or _normalize_string(nested_result.get("run_id")),
+        }
+    )
+
+
+def build_shell_handoff_contract(
+    *,
+    primary_result: object = None,
+    user_response_context: object = None,
+    interaction_affordances: object = None,
+    command_templates: object = None,
+    session_continuity: object = None,
+) -> Dict[str, object]:
+    primary_result_payload = _normalize_shell_primary_result(primary_result)
+    rendered_user_response = render_user_response_context(
+        user_response_context or {},
+        mode="handoff",
+    )
+    affordance_payload = _normalize_interaction_affordances(interaction_affordances)
+    template_payload = _normalize_command_templates(command_templates)
+    continuity_payload = _normalize_session_continuity(session_continuity)
+    warnings: List[str] = []
+    for source in (
+        rendered_user_response.get("warnings"),
+        affordance_payload.get("warnings"),
+        template_payload.get("warnings"),
+        continuity_payload.get("warnings"),
+    ):
+        for warning in _normalize_string_list(source):
+            if warning not in warnings:
+                warnings.append(warning)
+    has_any = any(
+        [
+            _normalize_string(primary_result_payload.get("status")) not in {"", "unknown"},
+            _normalize_string(rendered_user_response.get("status")) == "ready",
+            _normalize_string(affordance_payload.get("status")) == "ready",
+            _normalize_string(template_payload.get("status")) == "ready",
+            _normalize_string(continuity_payload.get("status")) == "ready",
+        ]
+    )
+    return _normalize_shell_handoff_contract(
+        {
+            "status": "ready" if has_any else "empty",
+            "contract_version": "1.0",
+            "mode": "handoff",
+            "required_fields": [
+                "primary_result",
+                "user_response_context",
+                "interaction_affordances",
+                "command_templates",
+                "session_continuity",
+            ],
+            "primary_result": primary_result_payload,
+            "user_response_context": rendered_user_response,
+            "interaction_affordances": affordance_payload,
+            "command_templates": template_payload,
+            "session_continuity": continuity_payload,
             "warnings": warnings,
         }
     )

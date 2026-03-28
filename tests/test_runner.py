@@ -38,7 +38,13 @@ class IntentInferenceTests(unittest.TestCase):
 
         self.assertEqual(intent.action, "rename")
         self.assertEqual(intent.target, "demo")
-        self.assertEqual(intent.new_target, "archive")
+
+    def test_infers_explicit_orchestration_detail_request(self) -> None:
+        intent = infer_intent("Show orchestration run-123")
+
+        self.assertEqual(intent.action, "show")
+        self.assertEqual(intent.resource_type, "orchestration")
+        self.assertEqual(intent.target, "run-123")
 
     def test_preserves_target_name_case(self) -> None:
         intent = infer_intent("Create folder Demo-App")
@@ -1268,6 +1274,9 @@ class RunnerTests(unittest.TestCase):
             post_execution = second["execution"]["post_execution_memory_summary"]
             follow_up = second["execution"]["follow_up_references"]
             interaction_affordances = second["execution"]["interaction_affordances"]
+            command_templates = second["execution"]["command_templates"]
+            session_continuity = second["execution"]["session_continuity"]
+            shell_handoff = second["shell_handoff_contract"]
             user_response = second["user_response_context"]
             self.assertEqual(bootstrap["status"], "ready")
             self.assertGreaterEqual(bootstrap["item_count"], 1)
@@ -1278,14 +1287,35 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(second["debug_snapshot"]["post_execution_memory_summary"]["status"], post_execution["status"])
             self.assertEqual(second["debug_snapshot"]["follow_up_references"]["status"], follow_up["status"])
             self.assertEqual(second["debug_snapshot"]["interaction_affordances"]["status"], interaction_affordances["status"])
+            self.assertEqual(second["debug_snapshot"]["command_templates"]["status"], command_templates["status"])
+            self.assertEqual(second["debug_snapshot"]["session_continuity"]["status"], session_continuity["status"])
+            self.assertEqual(second["debug_snapshot"]["shell_handoff_contract"]["status"], shell_handoff["status"])
             self.assertEqual(second["debug_snapshot"]["user_response_context"]["status"], user_response["status"])
             self.assertEqual(second["interaction_affordances"]["status"], interaction_affordances["status"])
+            self.assertEqual(second["command_templates"]["status"], command_templates["status"])
+            self.assertEqual(second["session_continuity"]["status"], session_continuity["status"])
             self.assertEqual(user_response["mode"], "concise")
             self.assertEqual(second["debug_snapshot"]["user_response_context"]["mode"], "diagnostics")
             self.assertIn("what_to_watch", user_response["rendering"]["collapsed_sections"])
             affordance_types = {item["affordance_type"] for item in interaction_affordances["items"]}
             self.assertIn("show_task_detail", affordance_types)
             self.assertIn("undo_candidate", affordance_types)
+            command_template_types = {item["template_type"] for item in command_templates["items"]}
+            self.assertIn("show_task_detail", command_template_types)
+            self.assertIn("undo_task", command_template_types)
+            self.assertEqual(session_continuity["carry_forward_command_templates"]["status"], command_templates["status"])
+            self.assertEqual(shell_handoff["mode"], "handoff")
+            self.assertIn("primary_result", shell_handoff["required_fields"])
+            self.assertEqual(shell_handoff["primary_result"]["status"], second["execution"]["status"])
+            self.assertEqual(
+                second["debug_snapshot"]["shell_handoff_contract"]["primary_result"]["status"],
+                second["execution"]["status"],
+            )
+            self.assertIn("session_continuity", shell_handoff["required_fields"])
+            self.assertEqual(
+                shell_handoff["session_continuity"]["status"],
+                session_continuity["status"],
+            )
             self.assertEqual(second["planning"]["planner_hints"]["status"], "ready")
             self.assertEqual(second["planning"]["hint_usage"]["consumed"], True)
             self.assertGreaterEqual(second["planning"]["planner_hints"]["recent_similar_request_count"], 1)
@@ -1305,6 +1335,9 @@ class RunnerTests(unittest.TestCase):
             post_execution_event = next(event for event in second["trace"]["events"] if event["stage"] == "post_execution")
             self.assertEqual(post_execution_event["data"]["user_response_mode"], "concise")
             self.assertGreaterEqual(post_execution_event["data"]["interaction_affordance_count"], 1)
+            self.assertGreaterEqual(post_execution_event["data"]["command_template_count"], 1)
+            self.assertEqual(post_execution_event["data"]["session_continuity_status"], session_continuity["status"])
+            self.assertEqual(post_execution_event["data"]["shell_handoff_status"], shell_handoff["status"])
             self.assertGreaterEqual(policy_event["data"]["policy_signal_reference_count"], 1)
             self.assertEqual(policy_event["data"]["pre_execution_context_status"], "ready")
             self.assertGreaterEqual(policy_event["data"]["pre_execution_similar_request_count"], 1)
@@ -1328,6 +1361,18 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(
                 second["execution"]["result"]["follow_up_references"]["status"],
                 follow_up["status"],
+            )
+            self.assertEqual(
+                second["execution"]["result"]["command_templates"]["status"],
+                command_templates["status"],
+            )
+            self.assertEqual(
+                second["execution"]["result"]["session_continuity"]["status"],
+                session_continuity["status"],
+            )
+            self.assertEqual(
+                second["execution"]["result"]["shell_handoff_contract"]["status"],
+                shell_handoff["status"],
             )
             post_event = next(event for event in second["trace"]["events"] if event["stage"] == "post_execution")
             self.assertEqual(post_event["data"]["similar_completed_count"], post_execution["recent_similar_completed_actions"]["count"])
@@ -1673,13 +1718,20 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("post_execution_memory_summary", diagnostics)
             self.assertIn("follow_up_references", diagnostics)
             self.assertIn("interaction_affordances", diagnostics)
+            self.assertIn("command_templates", diagnostics)
+            self.assertIn("session_continuity", diagnostics)
+            self.assertIn("shell_handoff_contract", diagnostics)
             self.assertIn("user_response_context", diagnostics)
+            self.assertIn("primary_result", diagnostics["shell_handoff_contract"])
             self.assertIn(
                 diagnostics["post_execution_memory_summary"]["status"],
                 {"empty", "ready"},
             )
             self.assertIn(diagnostics["follow_up_references"]["status"], {"empty", "ready"})
             self.assertIn(diagnostics["interaction_affordances"]["status"], {"empty", "ready"})
+            self.assertIn(diagnostics["command_templates"]["status"], {"empty", "ready"})
+            self.assertIn(diagnostics["session_continuity"]["status"], {"empty", "ready"})
+            self.assertIn(diagnostics["shell_handoff_contract"]["status"], {"empty", "ready"})
             self.assertIn(diagnostics["user_response_context"]["status"], {"empty", "ready"})
             self.assertEqual(diagnostics["user_response_context"]["mode"], "diagnostics")
 

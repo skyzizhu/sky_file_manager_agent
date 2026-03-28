@@ -120,7 +120,11 @@ class WorkbenchTests(unittest.TestCase):
             self.assertIn("post_execution_memory_summary", task_item["source"])
             self.assertIn("follow_up_references", task_item["source"])
             self.assertIn("interaction_affordances", task_item["source"])
+            self.assertIn("command_templates", task_item["source"])
+            self.assertIn("session_continuity", task_item["source"])
+            self.assertIn("shell_handoff_contract", task_item["source"])
             self.assertIn("user_response_context", task_item["source"])
+            self.assertIn("primary_result", task_item["source"]["shell_handoff_contract"])
             self.assertEqual(
                 task_item["governance"]["post_execution_memory_summary"]["status"],
                 task_item["source"]["post_execution_memory_summary"]["status"],
@@ -134,8 +138,20 @@ class WorkbenchTests(unittest.TestCase):
                 task_item["source"]["interaction_affordances"]["status"],
             )
             self.assertEqual(
+                task_item["governance"]["command_templates"]["status"],
+                task_item["source"]["command_templates"]["status"],
+            )
+            self.assertEqual(
+                task_item["governance"]["session_continuity"]["status"],
+                task_item["source"]["session_continuity"]["status"],
+            )
+            self.assertEqual(
                 task_item["governance"]["user_response_context"]["status"],
                 task_item["source"]["user_response_context"]["status"],
+            )
+            self.assertEqual(
+                task_item["governance"]["shell_handoff_contract"]["status"],
+                task_item["source"]["shell_handoff_contract"]["status"],
             )
             self.assertEqual(task_item["source"]["user_response_context"]["mode"], "handoff")
             self.assertEqual(
@@ -151,8 +167,20 @@ class WorkbenchTests(unittest.TestCase):
                 task_item["source"]["interaction_affordances"]["status"],
             )
             self.assertEqual(
+                task_item["recovery"]["command_templates"]["status"],
+                task_item["source"]["command_templates"]["status"],
+            )
+            self.assertEqual(
+                task_item["recovery"]["session_continuity"]["status"],
+                task_item["source"]["session_continuity"]["status"],
+            )
+            self.assertEqual(
                 task_item["recovery"]["user_response_context"]["status"],
                 task_item["source"]["user_response_context"]["status"],
+            )
+            self.assertEqual(
+                task_item["recovery"]["shell_handoff_contract"]["status"],
+                task_item["source"]["shell_handoff_contract"]["status"],
             )
             self.assertEqual(
                 orchestration_item["source"]["context"]["connectors"]["delivery_connector_name"],
@@ -166,7 +194,11 @@ class WorkbenchTests(unittest.TestCase):
             self.assertIn("post_execution_memory_summary", orchestration_item["source"])
             self.assertIn("follow_up_references", orchestration_item["source"])
             self.assertIn("interaction_affordances", orchestration_item["source"])
+            self.assertIn("command_templates", orchestration_item["source"])
+            self.assertIn("session_continuity", orchestration_item["source"])
+            self.assertIn("shell_handoff_contract", orchestration_item["source"])
             self.assertIn("user_response_context", orchestration_item["source"])
+            self.assertIn("primary_result", orchestration_item["source"]["shell_handoff_contract"])
             self.assertEqual(
                 orchestration_item["governance"]["post_execution_memory_summary"]["status"],
                 orchestration_item["source"]["post_execution_memory_summary"]["status"],
@@ -180,8 +212,20 @@ class WorkbenchTests(unittest.TestCase):
                 orchestration_item["source"]["interaction_affordances"]["status"],
             )
             self.assertEqual(
+                orchestration_item["governance"]["command_templates"]["status"],
+                orchestration_item["source"]["command_templates"]["status"],
+            )
+            self.assertEqual(
+                orchestration_item["governance"]["session_continuity"]["status"],
+                orchestration_item["source"]["session_continuity"]["status"],
+            )
+            self.assertEqual(
                 orchestration_item["governance"]["user_response_context"]["status"],
                 orchestration_item["source"]["user_response_context"]["status"],
+            )
+            self.assertEqual(
+                orchestration_item["governance"]["shell_handoff_contract"]["status"],
+                orchestration_item["source"]["shell_handoff_contract"]["status"],
             )
             self.assertEqual(orchestration_item["source"]["user_response_context"]["mode"], "handoff")
             self.assertEqual(
@@ -197,8 +241,20 @@ class WorkbenchTests(unittest.TestCase):
                 orchestration_item["source"]["interaction_affordances"]["status"],
             )
             self.assertEqual(
+                orchestration_item["recovery"]["command_templates"]["status"],
+                orchestration_item["source"]["command_templates"]["status"],
+            )
+            self.assertEqual(
+                orchestration_item["recovery"]["session_continuity"]["status"],
+                orchestration_item["source"]["session_continuity"]["status"],
+            )
+            self.assertEqual(
                 orchestration_item["recovery"]["user_response_context"]["status"],
                 orchestration_item["source"]["user_response_context"]["status"],
+            )
+            self.assertEqual(
+                orchestration_item["recovery"]["shell_handoff_contract"]["status"],
+                orchestration_item["source"]["shell_handoff_contract"]["status"],
             )
             self.assertEqual(
                 orchestration_item["collaboration"]["handoff"]["primary_channel"],
@@ -208,6 +264,10 @@ class WorkbenchTests(unittest.TestCase):
                 item["affordance_type"] for item in orchestration_item["source"]["interaction_affordances"]["items"]
             }
             self.assertIn("show_orchestration_detail", orchestration_affordance_types)
+            orchestration_template_types = {
+                item["template_type"] for item in orchestration_item["source"]["command_templates"]["items"]
+            }
+            self.assertIn("show_orchestration_detail", orchestration_template_types)
 
     def test_workbench_surfaces_derived_task_context_lineage(self) -> None:
         runner = FolderAgentRunner()
